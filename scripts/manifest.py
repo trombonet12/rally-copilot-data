@@ -12,6 +12,9 @@ Los archivos de SEPARADOS (satélite z17) NO van en manifest.json sino en manife
 formato de entrada): las apps ya instaladas descargan TODO lo que lista manifest.json (no ignoran ids desconocidos) y un
 z17 de ~1 GB les rompería la actualización por el límite de espacio. Solo una app que lo pida lee manifest-extra.json.
 
+La rejilla de tramos compartidos (`rejilla`, ~130 KB) va en manifest.json: una app que no la conozca la baja de más (el
+filtro de la app solo deja fuera lo bajo demanda con id conocido), un coste de decenas de KB; ver scripts/rejilla.py.
+
 La voz Sharvard (`voz-sharvard` y `voz-sharvard-tokens`, ~21 MB) sí va en manifest.json: la app nueva no la empaqueta y
 la baja al elegirla (ids bajo demanda); una app vieja que la descargue de más solo gasta 21 MB una vez.
 """
@@ -40,6 +43,8 @@ ARCHIVOS = [
     {"id": "radares", "nombre": "radares-mallorca.tsv", "atribucion": "DGT (CC BY); © OpenStreetMap contributors",
      "licencia": "CC-BY, ODbL-1.0"},
     {"id": "pk", "nombre": "pk-mallorca.tsv", "atribucion": "© OpenStreetMap contributors", "licencia": "ODbL-1.0"},
+    {"id": "rejilla", "nombre": "rejilla-mallorca.tsv.gz", "atribucion": "© OpenStreetMap contributors",
+     "licencia": "ODbL-1.0"},
     {"id": "satelite-z17", "nombre": "pnoa-mallorca-z17.pmtiles", "atribucion": "PNOA CC-BY 4.0 scne.es",
      "licencia": "CC-BY-4.0"},
     # Voz Sharvard (Piper es_ES int8): no va en el APK, la app la baja al elegirla (scripts/voz.py).
@@ -51,8 +56,8 @@ ARCHIVOS = [
      "licencia": "CC-BY-3.0"},
 ]
 # Archivos que se omiten del manifest si no estan en la carpeta (la app actual solo exige los demas).
-OPCIONALES = {"valhalla", "busqueda", "relieve", "curvas", "vias-notas", "radares", "pk", "satelite-z17",
-              "voz-sharvard", "voz-sharvard-tokens"}
+OPCIONALES = {"valhalla", "busqueda", "relieve", "curvas", "vias-notas", "radares", "pk", "rejilla",
+              "satelite-z17", "voz-sharvard", "voz-sharvard-tokens"}
 # Opcionales que van en manifest-extra.json y nunca en manifest.json (ver la docstring del modulo).
 SEPARADOS = {"satelite-z17"}
 NOMBRE_EXTRA = "manifest-extra.json"
