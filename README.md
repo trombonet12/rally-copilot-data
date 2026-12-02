@@ -23,7 +23,9 @@ release y solo baja los que han cambiado.
 | `pk-mallorca.tsv` | Hitos kilometricos (`highway=milestone` con `ref` y `distance`) para decir el punto kilometrico en «donde estoy» (formato `#pk v1`, ver abajo; pocos KB). Opcional (`id` `pk`) y **en `manifest.json`** | OpenStreetMap |
 | `rejilla-mallorca.tsv.gz` | Rejilla de tramos compartidos: cada carretera con referencia cortada en celdas fijas (en pueblos y cruces, de 1 a 8 km), en los dos sentidos, con id estable, nombre, geometria y huella (formato `#rejilla-mallorca v1`, ver abajo; ~130 KB). Opcional (`id` `rejilla`) y **en `manifest.json`**. Junto a ella se publica `rejilla-estado.json` (indices ya usados; no va en el manifest ni lo lee la app) | OpenStreetMap |
 | `voz-sharvard.onnx` y `voz-sharvard-tokens.txt` | Voz Sharvard (Piper es_ES, int8, 22 050 Hz, 21 MB): el modelo y sus tokens, sacados del paquete oficial de sherpa-onnx (`scripts/voz.py`, SHA-256 fijado). Rally Copilot no la empaqueta: la baja al elegirla. Opcionales (`id` `voz-sharvard` y `voz-sharvard-tokens`) y **en `manifest.json`** | Harvard sentences, Univ. de Edimburgo (CC BY 3.0); Piper |
+| `relays.json` | Relays de Nostr de los grupos: `{"v":1,"relays":["wss://…"]}`. Archivo estático versionado en `datos/relays.json` y copiado tal cual al publicar (la app lo lee de `filesDir/mapa/relays.json`: el nombre es exacto). Opcional (`id` `relays`), **en `manifest.json`** y en `base.archivos` de `regiones.json` | Rally Copilot |
 | `manifest.json` | Índice: versión, tamaño, SHA-256, URL y atribución de cada archivo | Generado |
+| `regiones.json` | Índice por regiones (ver «Regiones»): comunidades autónomas con sus archivos `<dato>-<región>.<ext>`, SHA-256, bytes y contorno. Convive con `manifest.json` | Generado |
 | `manifest-extra.json` | Mismo formato que `manifest.json`, solo con los archivos opcionales que las apps ya instaladas no deben bajar (hoy `satelite-z17`). Se omite si no hay ninguno | Generado |
 
 Cada archivo del manifest lleva su propia `version`. El satélite (z16 y z17) cambia rara vez: se reutiliza el de la release
@@ -33,7 +35,36 @@ El z17 está en `manifest-extra.json` y no en `manifest.json` porque las apps in
 lista `manifest.json` (no ignoran los desconocidos) y su límite de espacio es de 2 GB. Para pasarlo a `manifest.json`
 hay que vaciar `SEPARADOS` en `scripts/manifest.py`, cuando ya no queden apps antiguas.
 
-Área: bbox `2.30,39.26,3.50,39.97` (oeste, sur, este, norte).
+Área de Mallorca: bbox `2.30,39.26,3.50,39.97` (oeste, sur, este, norte).
+
+## Regiones (comunidades autónomas)
+
+Además de los archivos de Mallorca (que **no cambian**: las apps antiguas siguen bajando `manifest.json` y `*-mallorca.*`), cada
+release lleva los datos por región y un índice `regiones.json`. Contrato: `docs/investigacion/espana.md` § «Contrato de regiones v1»
+del repo de la app.
+
+- **Región**: comunidad autónoma con id `es-<iso>` (`es-ib` = Illes Balears con Mallorca, Menorca, Ibiza y Formentera, `es-an`,
+  `es-ct`, `es-pv`, `es-cn`…). El catálogo de las 19 (17 comunidades + Ceuta y Melilla) está en `datos/regiones-es.json`: PBF de
+  Geofabrik, provincias INE, latitud de referencia, mínimos de comprobación, recuadro y contorno (`scripts/regiones.py`; el
+  contorno lo genera una sola vez `scripts/contornos.py` desde los límites `admin_level=4` de OSM).
+- **Archivos** (`<dato>-<región>.<ext>`; `mapa` y `vias` obligatorios, el resto opcionales): `mapa-es-ib.pmtiles`, `vias-es-ib.tsv.gz`,
+  `valhalla-es-ib.tar`, `busqueda-es-ib.sqlite`, `pk-es-ib.tsv`, `rejilla-es-ib.tsv.gz`, `cinemometros-es-ib.tsv` (formato `#radares v1`),
+  y solo si se pide el relieve: `relieve-es-ib.pmtiles`, `curvas-es-ib.pmtiles` y `vias-notas-es-ib.tsv.gz`. Además se publica
+  `rejilla-estado-es-ib.json` (estado de ids de la región; no va en el índice). Los formatos son los de Mallorca y las cabeceras
+  siguen siendo `#vias-mallorca v1` y `#rejilla-mallorca v1` (es lo que lee la app).
+- **`regiones.json`**: `{"v":1,"base":{"archivos":[…]},"regiones":[{"id","nombre","bbox":[oeste,sur,este,norte],"contorno","archivos":[…]}]}`
+  con `archivos` = `{"id","nombre","bytes","sha256","opcional"}`. `contorno` = polylines de Google 1e5 (simplificado a ~100 m), uno
+  por isla o parte del territorio separados por `;`. Un archivo de ≥ 2 GiB se parte en `<nombre>.part1…N` y su entrada añade
+  `partes: [{"nombre","bytes","sha256"}]` (con `bytes` y `sha256` del archivo entero). `base.archivos` lleva hoy solo `relays.json`
+  (el pack `es-base` nacional aún no existe). Las apps nuevas leen `releases/latest/download/regiones.json` y bajan cada archivo de
+  `releases/latest/download/<nombre>`.
+- **Provincia INE en los ids de la rejilla**: `es.<INE>.<ref>.<c|d>.<nnn>` (`es.07.ma-10.c.012`). La provincia de cada punto sale de las
+  relaciones `admin_level=6` del PBF; una carretera que cruza provincias se corta en el límite (corte duro) y lo que cae fuera de las
+  provincias de la región no genera celdas. El estado (`rejilla-estado-<id>.json`) pasa a la versión 2 (claves `<provincia>.<ref>.<c|d>`);
+  el de Mallorca (versión 1) se migra solo. `es-ib` hereda en su primera release los ids de la rejilla de Mallorca.
+- **Regiones no regeneradas**: si una ejecución solo regenera unas regiones, las demás se copian de la release anterior verificando su
+  SHA-256 contra su `regiones.json`, para que no desaparezcan de la release `latest`.
+- Local: `python -I scripts/pk.py --pbf es-ib.osm.pbf --salida pk-es-ib.tsv --region es-ib`, igual con `radares.py` y `rejilla.py`.
 
 ### Teselas de enrutado (Valhalla)
 
@@ -235,7 +266,11 @@ La app lee ese manifest y descarga las `url` de los archivos cuyo SHA-256 no coi
 ## Cómo se lanza
 
 - **Automático**: el día 1 de cada mes a las 03:00 UTC. Reutiliza el satélite (z16 y z17) de la última release.
-- **Manual**: pestaña *Actions* → *Datos Mallorca* → *Run workflow*. La casilla `satelite` fuerza a descargar de nuevo
+- **Regiones**: input `regiones` (ids separados por coma, `todas` o `ninguna`; por defecto `es-ib`), variable de repositorio `REGIONES` en las
+  ejecuciones programadas (si no existe, `es-ib`). Activar una comunidad = añadir su id (la lista de las 19 está en `datos/regiones-es.json`).
+  Input `relieve_regiones` (por defecto no): MDT05, curvas y perfil de altura de las regiones con rango de altura verificado (`altura` en el catálogo;
+  hoy solo `es-ib`). Cada región se genera en una matriz de jobs (`mapa`, `valhalla`, `datos`, `relieve`), cada uno con su límite de 6 h.
+- **Manual**: pestaña *Actions* → *Datos Mallorca y regiones* → *Run workflow*. La casilla `satelite` fuerza a descargar de nuevo
   las teselas PNOA z16 y z17 (lento: decenas de miles de peticiones al IGN) y se activa sola, para cada una, si la última
   release no la trae. Para generar el z17 por primera vez basta lanzarlo con la casilla sin marcar: el z16 se reutiliza.
 - El z17 se genera en el job propio `satelite_z17` (~4–5 h estimadas, en paralelo a `build`; límite de 6 h por job). Si el
@@ -252,9 +287,11 @@ fijadas por SHA y las actualiza Dependabot cada mes.
 
 ## Seguridad del workflow
 
-- Cuatro jobs: `decidir`, `build` y `satelite_z17` solo tienen `contents: read`; el código de terceros (Maven/Planetiler,
-  npm, pip) se ejecuta en `build`, sin `GH_TOKEN`. Solo `publicar` tiene `contents: write`: descarga el artefacto, genera el
-  manifest, crea la release y aplica la retención.
+- Jobs: `decidir`, `build`, `satelite_z17` y `region` (matriz) solo tienen `contents: read`; el código de terceros (Maven/Planetiler,
+  npm, pip, Docker) se ejecuta ahí, sin `GH_TOKEN`. Tienen `contents: write` solo `publicar` (descarga el artefacto, genera el
+  manifest y crea la release **en borrador**), `publicar_region` (sube a ese borrador los archivos de cada región, solo con scripts propios,
+  `gh` y utilidades del sistema) y `cerrar` (escribe `regiones.json`, publica el borrador como `latest` y aplica la retención). Si algo falla, el
+  borrador no se publica y `latest` sigue siendo la release anterior.
 - El satélite reutilizado de la release anterior se verifica contra el SHA-256 de su `manifest.json` (z16) o
   `manifest-extra.json` (z17) antes de usarlo.
 - **Riesgos conocidos sin mitigar**: `osmium` de PyPI se fija por versión pero no por hash, y Planetiler descarga con
@@ -273,6 +310,9 @@ fijadas por SHA y las actualiza Dependabot cada mes.
 - `scripts/estilo.mjs`: genera estilos (con relieve, curvas y placas), sprites y fuentes (dependencia npm en `estilo/`).
 - `scripts/valhalla.sh`: genera `valhalla-mallorca.tar` con la imagen Docker oficial de Valhalla.
 - `scripts/voz.py`: baja el paquete de la voz Sharvard de sherpa-onnx, verifica su SHA-256 y publica solo `voz-sharvard.onnx` y `voz-sharvard-tokens.txt`.
+- `scripts/regiones.py`: catálogo de regiones (`datos/regiones-es.json`), contornos, matrices del workflow, `regiones.json` (sha256, partes de ≥ 2 GiB) y validación de `relays.json`.
+- `scripts/contornos.py`: rellena `bbox` y `contorno` del catálogo con los límites de OSM (herramienta de una sola vez; usa Nominatim).
+- `datos/regiones-es.json`, `datos/relays.json`: catálogo de regiones y relays de Nostr (estáticos, versionados).
 - `scripts/manifest.py`: escribe `manifest.json` y, si hay archivos separados (z17), `manifest-extra.json` (los opcionales ausentes se omiten).
 - `scripts/test_scripts.py`: pruebas sin red (`python -I -m unittest discover -s scripts -p 'test_*.py'`).
 
