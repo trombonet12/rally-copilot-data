@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -466,6 +467,45 @@ class IndiceLugaresTest(unittest.TestCase):
         self.assertEqual([(c.nombre, c.longitud_m, c.huella) for c in con_indice],
                          [(c.nombre, c.longitud_m, c.huella) for c in con_lista])
         self.assertGreater(len(con_lista), 4)
+
+
+class DeterminismoTest(unittest.TestCase):
+    """La rejilla debe salir byte a byte igual con cualquier semilla de hash y cualquier orden de entrada.
+
+    El fixture son las vías con ref de Menorca alrededor de la Me-14, que tiene rotondas: sus nodos `("R", n)` llevan un str y
+    un `set` de ellos se recorría en un orden que cambiaba con PYTHONHASHSEED (1.343 o 1.344 celdas según la ejecución)."""
+
+    FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "vias-menorca-me14.tsv.gz")
+    CODIGO = "\n".join([
+        "import hashlib, os, random, sys, tempfile",
+        "sys.path.insert(0, sys.argv[1])",
+        "import rejilla as R",
+        "vias, display = R.leer_vias(sys.argv[2])",
+        "if sys.argv[3] != '0':",
+        "    random.Random(int(sys.argv[3])).shuffle(vias)",
+        "celdas = R.generar(vias, display, {}, [])",
+        "R.asignar_ids(celdas, None, R.estado_vacio())",
+        "ruta = os.path.join(tempfile.mkdtemp(), 'r.tsv.gz')",
+        "R.escribir(celdas, ruta)",
+        "print(len(celdas), hashlib.sha256(open(ruta, 'rb').read()).hexdigest())",
+    ])
+
+    def _huella(self, semilla_hash, semilla_orden):
+        env = {**os.environ, "PYTHONHASHSEED": str(semilla_hash)}
+        res = subprocess.run(
+            [sys.executable, "-c", self.CODIGO, os.path.dirname(__file__), self.FIXTURE, str(semilla_orden)],
+            env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout.strip()
+
+    def test_mismos_bytes_con_cualquier_semilla_de_hash(self):
+        resultados = {self._huella(s, 0) for s in range(10)}
+        self.assertEqual(len(resultados), 1, resultados)
+
+    def test_mismos_bytes_con_la_entrada_barajada(self):
+        base = self._huella(0, 0)
+        for orden in (1, 2, 3):
+            self.assertEqual(self._huella(5, orden), base, f"orden {orden}")
 
 
 class ArchivoTest(unittest.TestCase):

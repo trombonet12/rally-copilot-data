@@ -626,7 +626,7 @@ def orientar(red: Red, cadenas: list[Cadena]) -> None:
         while cola:
             i = cola.popleft()
             ci = cadenas[i]
-            for x in {ci.ini, ci.fin}:
+            for x in ((ci.ini,) if ci.ini == ci.fin else (ci.ini, ci.fin)):  # en orden: un set de nodos ("R", n) varía con el hash
                 aqui = set(por_nodo[x])
                 llega = (x == ci.fin and ci.r == 1) or (x == ci.ini and ci.r == -1)
                 for j in sorted(aqui):
