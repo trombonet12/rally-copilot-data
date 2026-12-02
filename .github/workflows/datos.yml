@@ -47,6 +47,10 @@ on:
         description: 'Regiones a generar: ids separados por coma (es-ib,es-ct), todas o ninguna (las demas se copian de la ultima release)'
         type: string
         default: 'es-ib'
+      base:
+        description: 'Generar el pack base es-base (mapa z0-z8 de toda España y Valhalla de la red principal); si no, se copia el de la ultima release'
+        type: boolean
+        default: false
       relieve_regiones:
         description: 'Generar tambien relieve, curvas y perfil de altura (MDT05) de las regiones que lo admiten (lento)'
         type: boolean
@@ -576,6 +580,116 @@ jobs:
           retention-days: 3
           compression-level: 0
 
+  # Pack base nacional `es-base` (solo si se pide: input `base` o variable de repositorio BASE_ES=true; si no, `cerrar` copia el
+  # de la release anterior): mapa vectorial a poco zoom (z0-z8) de toda España y teselas de Valhalla solo de la red
+  # principal (motorway, trunk, primary y secondary: los niveles 0 y 1 de Valhalla). Sin token. PBF = España peninsular y
+  # Baleares + Canarias (Geofabrik las publica aparte), unidos con osmium. VERIFICAR en la primera ejecucion: RAM de Planetiler
+  # con el PBF de 1,5 GB (-Xmx12g en un runner de 16 GB), espacio en disco y el tamaño de los dos archivos (estimado:
+  # mapa 5-15 MB, valhalla 100-180 MB). Planetiler: se excluyen pois, buildings y transit; a z <= 8 el esquema de Protomaps
+  # ya solo trae autovias, carreteras principales, nucleos y limites.
+  base:
+    name: Pack base es-base
+    needs: decidir
+    if: ${{ inputs.base || vars.BASE_ES == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Herramientas (osmium-tool, pmtiles)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends osmium-tool
+          mkdir -p "$RUNNER_TEMP/pmtiles-dl" "$RUNNER_TEMP/bin"
+          archivo="go-pmtiles_${PMTILES}_Linux_x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pmtiles-dl/$archivo" \
+            "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES}/${archivo}"
+          (cd "$RUNNER_TEMP/pmtiles-dl" && echo "${PMTILES_SHA256}  ${archivo}" | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/pmtiles-dl/$archivo" -C "$RUNNER_TEMP/bin" pmtiles
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Espana (peninsula, Baleares, Ceuta y Melilla) + Canarias en un solo PBF; los originales se borran para no agotar el disco.
+      - name: PBF de España y Canarias (Geofabrik)
+        run: |
+          set -euo pipefail
+          mkdir -p salida trabajo/data/sources
+          for url in https://download.geofabrik.de/europe/spain-latest.osm.pbf \
+                     https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf; do
+            f="trabajo/$(basename "$url")"
+            curl -fsSL --retry 3 -o "$f" "$url"
+            curl -fsSL --retry 3 -o "$f.md5" "$url.md5"
+            echo "$(cut -d' ' -f1 "$f.md5")  $f" | md5sum -c -
+          done
+          osmium merge --overwrite -o trabajo/espana.osm.pbf trabajo/spain-latest.osm.pbf trabajo/canary-islands-latest.osm.pbf
+          rm -f trabajo/spain-latest.osm.pbf trabajo/canary-islands-latest.osm.pbf
+          ls -l trabajo/espana.osm.pbf
+          df -h . | tail -1
+
+      # Solo la red principal para Valhalla (clases de los niveles 0 y 1); `w/` = vias, con sus nodos.
+      - name: Red principal (osmium tags-filter)
+        run: |
+          set -euo pipefail
+          osmium tags-filter --overwrite -o trabajo/base-vias.osm.pbf trabajo/espana.osm.pbf \
+            w/highway=motorway,motorway_link,trunk,trunk_link,primary,primary_link,secondary,secondary_link
+          ls -l trabajo/base-vias.osm.pbf
+
+      - name: Mapa - poligonos de agua y tierra (cache)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            trabajo/data/sources/water-polygons-split-3857.zip
+            trabajo/data/sources/land-polygons-split-3857.zip
+          key: osmdata-poligonos-region
+          restore-keys: osmdata-poligonos-
+
+      - name: Mapa base - Planetiler (z0-z8)
+        run: |
+          set -euo pipefail
+          mv trabajo/espana.osm.pbf trabajo/data/sources/es-base.osm.pbf
+          mkdir -p trabajo/basemaps
+          cd trabajo/basemaps
+          git init -q
+          git remote add origin https://github.com/protomaps/basemaps.git
+          git fetch -q --depth 1 origin "$PROTOMAPS_SHA"
+          git checkout -q FETCH_HEAD
+          cd tiles
+          mvn -B -q package -DskipTests
+          jars=("$PWD"/target/*-with-deps.jar)
+          if [ "${#jars[@]}" -ne 1 ] || [ ! -f "${jars[0]}" ]; then
+            echo "::error::No se encontro un unico *-with-deps.jar"
+            exit 1
+          fi
+          cd "$GITHUB_WORKSPACE/trabajo"
+          # oeste,sur,este,norte de España con Baleares y Canarias.
+          java -Xmx12g -jar "${jars[0]}" --area=es-base --bounds=-18.5,27.5,4.5,44.0 --download --maxzoom=8 \
+            --exclude-layers=pois,buildings,transit \
+            --output="$GITHUB_WORKSPACE/salida/mapa-es-base.pmtiles" --force
+          pmtiles show "$GITHUB_WORKSPACE/salida/mapa-es-base.pmtiles"
+          rm -f data/sources/es-base.osm.pbf
+
+      - name: Valhalla - red principal (niveles 0 y 1)
+        run: VALHALLA_TAR=valhalla-es-base.tar bash scripts/valhalla.sh trabajo/base-vias.osm.pbf salida
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: base-es-base
+          path: salida/
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
   # Datos de una region (comunidad autonoma) en una matriz region x componente. Sin token (ejecuta Maven/Planetiler, pip
   # y Docker). Cada componente sube su parte de salida/ como artefacto `region-<id>-<componente>`:
   #   mapa     -> mapa-<id>.pmtiles (Planetiler con el PBF de Geofabrik de la region)
@@ -782,6 +896,8 @@ jobs:
         env:
           ALTURA_MAX_M: ${{ matrix.altura_max_valida }}
           ALTURA_ESPERADA_M: ${{ matrix.dem_esperada }}
+          WCS_COBERTURA: ${{ matrix.wcs_cobertura }}
+          EPSG_MDT: ${{ matrix.epsg_mdt }}
         run: BBOX="$BBOX_REGION" SUFIJO="$REGION" bash scripts/relieve.sh salida
 
       - name: Perfil de altura de las vias (MDT05)
@@ -1082,7 +1198,7 @@ jobs:
   # anterior (los borradores huerfanos los limpia el job `publicar` de la siguiente ejecucion).
   cerrar:
     name: Cerrar release
-    needs: [decidir, publicar, publicar_region]
+    needs: [decidir, publicar, publicar_region, base]
     if: ${{ !cancelled() && needs.publicar.result == 'success' && (needs.publicar_region.result == 'success' || needs.publicar_region.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1107,13 +1223,48 @@ jobs:
           merge-multiple: true
           path: fragmentos
 
-      # regiones.json (formato del contrato) y su comprobacion; `datos/` aporta la base (relays.json, el mismo que el
-      # manifest.json de siempre).
+      - name: Pack base - artefacto del job base
+        if: needs.base.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: base-es-base
+          path: base-dir
+
+      # Pack base es-base: el recien generado o, si no se genero (o su job fallo), el de la release anterior verificado contra su
+      # regiones.json. Junto a `relays.json` (el mismo de datos/ que lleva el manifest.json de siempre) forma base.archivos.
+      - name: Pack base - archivos
+        run: |
+          set -euo pipefail
+          mkdir -p base-dir previo-base
+          if [ ! -f base-dir/mapa-es-base.pmtiles ] || [ ! -f base-dir/valhalla-es-base.tar ]; then
+            if [ "${{ needs.base.result }}" = "failure" ]; then echo "::warning::El job base fallo: se reutiliza el pack base de la release anterior"; fi
+            if curl -fsSL --retry 3 --max-time 120 --max-filesize 5000000 -o previo-base/regiones.json                  "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/regiones.json"; then
+              rm -f base-dir/mapa-es-base.pmtiles base-dir/valhalla-es-base.tar
+              for n in $(python3 -I -c 'import json, sys; [print(a["nombre"]) for a in json.load(open(sys.argv[1], encoding="utf-8")).get("base", {}).get("archivos", []) if a["nombre"] != "relays.json"]' previo-base/regiones.json); do
+                gh release download --repo "$GITHUB_REPOSITORY" --dir base-dir --clobber --pattern "$n"
+              done
+              python3 -I scripts/regiones.py verificar-base --carpeta base-dir --previo previo-base/regiones.json
+            else
+              echo "::notice::Sin pack base previo: base.archivos solo lleva relays.json"
+            fi
+          fi
+          cp datos/relays.json base-dir/relays.json
+          ls -l base-dir
+          nuevos=()
+          for f in base-dir/mapa-es-base.pmtiles base-dir/valhalla-es-base.tar; do
+            if [ -f "$f" ]; then
+              if [ "$(stat -c %s "$f")" -ge 2147483648 ]; then echo "::error::$f supera 2 GiB"; exit 1; fi
+              nuevos+=("$f")
+            fi
+          done
+          if [ "${#nuevos[@]}" -gt 0 ]; then gh release upload "$TAG" "${nuevos[@]}" --repo "$GITHUB_REPOSITORY" --clobber; fi
+
+      # regiones.json (formato del contrato) y su comprobacion.
       - name: regiones.json
         run: |
           set -euo pipefail
           mkdir -p fragmentos
-          python3 -I scripts/regiones.py indice --fragmentos fragmentos --base datos --salida regiones.json
+          python3 -I scripts/regiones.py indice --fragmentos fragmentos --base base-dir --salida regiones.json
           python3 -I -c 'import json; d = json.load(open("regiones.json", encoding="utf-8")); print([r["id"] for r in d["regiones"]], [a["nombre"] for a in d["base"]["archivos"]])'
           gh release upload "$TAG" regiones.json --repo "$GITHUB_REPOSITORY" --clobber
 
