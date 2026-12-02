@@ -8,6 +8,7 @@ recuadro y el contorno, el resto está escrito a mano):
     "geofabrik": "europe/spain/islas-baleares/islas-baleares-latest.osm.pbf", "provincias": ["07"],
     "latitud": 39.6, "xmx": "6g", "relieve": true, "minimos": {"celdas": 200, "hitos": 20, "fijos": 5},
     "altura": {"dem": [1300, 1600], "vias": [300, 1600], "max_valida": 2500},
+    "mdt": {"cobertura": "Elevacion4083_5", "epsg": 4083}   (solo si no es la cobertura por defecto Elevacion25830_5 / 25830)
     "bbox": [oeste, sur, este, norte], "contorno": "<polyline 1e5 simplificado>"}]}
 `contorno`: anillos exteriores de la comunidad como polylines de Google con precisión 1e5, separados por `;` (un anillo por
 isla o parte; el `;` no es un carácter de polyline). Es solo para saber «¿estoy en esta región?»: huecos ignorados y
@@ -69,8 +70,10 @@ DATOS = [
 PLANTILLAS = {d: pl for d, pl, _ in DATOS}
 # Se publican con la región pero no van en `archivos` (no los lee la app; la siguiente release los hereda).
 AUXILIARES = ["rejilla-estado-{r}.json"]
-# Archivos del pack base (no llevan región en el nombre): `relays.json` se copia de datos/relays.json al publicar.
-BASE = [("relays", "relays.json", True)]
+# Archivos del pack base nacional `es-base` (id, nombre, opcional): el mapa a poco zoom de toda España y las teselas de
+# Valhalla de la red principal (job `base`, solo si se pide) y `relays.json`, que se copia de datos/relays.json al publicar.
+BASE = [("mapa", "mapa-es-base.pmtiles", True), ("valhalla", "valhalla-es-base.tar", True), ("relays", "relays.json", True)]
+BASE_GENERADOS = ("mapa-es-base.pmtiles", "valhalla-es-base.tar")
 ID_REGION = re.compile(r"^es-[a-z]{2}$")
 
 
@@ -335,6 +338,9 @@ def matriz(regiones: list[dict], url_base: str = "https://download.geofabrik.de/
                 "vias_min": altura["vias"][0] if altura else 0,
                 "vias_max": altura["vias"][1] if altura else 0,
                 "altura_max_valida": altura["max_valida"] if altura else 0,
+                # MDT05 del IGN: la península y Baleares van en UTM 30 (ETRS89); Canarias, en REGCAN95 / UTM 28 (EPSG:4083)
+                "wcs_cobertura": r.get("mdt", {}).get("cobertura", "Elevacion25830_5"),
+                "epsg_mdt": str(r.get("mdt", {}).get("epsg", 25830)),
             })
     return {"include": include}
 
@@ -447,6 +453,21 @@ def archivos_base(carpeta: str) -> list[dict]:
     return res
 
 
+def verificar_base(carpeta: str, previo: dict) -> list[str]:
+    """Errores si algún archivo generado del pack base de `carpeta` (copiado de la release anterior) no coincide con el
+    sha256 que declara `base.archivos` del regiones.json previo, o si el previo declara alguno que falta."""
+    antes = {a["nombre"]: a for a in previo.get("base", {}).get("archivos", [])}
+    errores = []
+    for nombre in BASE_GENERADOS:
+        ruta = os.path.join(carpeta, nombre)
+        if nombre in antes and not os.path.isfile(ruta):
+            errores.append(f"{nombre}: falta (estaba en el índice previo)")
+        elif os.path.isfile(ruta) and (nombre not in antes or sha256_de([ruta]) != antes[nombre]["sha256"]
+                                       or os.path.getsize(ruta) != antes[nombre]["bytes"]):
+            errores.append(f"{nombre}: no coincide con el índice previo")
+    return errores
+
+
 def validar_relays(contenido: dict) -> list[str]:
     """Formato de relays.json: {"v": 1, "relays": ["wss://...", ...]} sin repetidos."""
     errores = []
@@ -553,6 +574,9 @@ def main() -> int:
     i.add_argument("--fragmentos", required=True)
     i.add_argument("--salida", required=True)
     i.add_argument("--base", help="carpeta con los archivos del pack base (relays.json)")
+    b = sub.add_parser("verificar-base", help="comprueba el pack base copiado de la release anterior contra su regiones.json")
+    b.add_argument("--carpeta", required=True)
+    b.add_argument("--previo", required=True)
     c = sub.add_parser("catalogo", help="comprueba el catálogo y lo resume")
     c.add_argument("--catalogo", default=CATALOGO_DEFECTO)
     args = p.parse_args()
@@ -600,6 +624,12 @@ def main() -> int:
         _escribir_json(args.salida, indice)
         print(f"regiones.json: {len(indice['regiones'])} regiones, {os.path.getsize(args.salida)} bytes")
         return 0
+    if args.orden == "verificar-base":
+        with open(args.previo, encoding="utf-8") as f:
+            errores = verificar_base(args.carpeta, json.load(f))
+        for e in errores:
+            print(f"::error::{e}", file=sys.stderr)
+        return 1 if errores else 0
     cat = cargar_catalogo(args.catalogo)
     for r in cat["regiones"]:
         print(f"{r['id']}: {r['nombre']} · provincias {','.join(r.get('provincias', []))} · "

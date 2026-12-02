@@ -101,11 +101,18 @@ class CatalogoTest(unittest.TestCase):
         sin = {(x["id"], x["componente"]) for x in G.matriz(CAT["regiones"])["include"]}
         self.assertIn(("es-ib", "relieve"), con)
         self.assertNotIn(("es-ib", "relieve"), sin)
-        self.assertFalse({c for c in con if c[0] in ("es-an", "es-cn")} & {("es-an", "relieve"), ("es-cn", "relieve")})
+        self.assertNotIn(("es-an", "relieve"), con)  # sin rango de altura verificado
+        self.assertIn(("es-cn", "relieve"), con)
         self.assertEqual(len(sin), 19 * 3)
         otras = {x["id"]: x for x in G.matriz(CAT["regiones"])["include"]}
         self.assertTrue(otras["es-cn"]["geofabrik"].startswith("https://download.geofabrik.de/africa/canary-islands/"))
         self.assertEqual(otras["es-an"]["xmx"], "10g")
+
+    def test_canarias_usa_la_cobertura_y_el_crs_del_mdt_de_regcan95(self):
+        por_id = {x["id"]: x for x in G.matriz(CAT["regiones"], relieve=True)["include"] if x["componente"] == "relieve"}
+        self.assertEqual((por_id["es-cn"]["wcs_cobertura"], por_id["es-cn"]["epsg_mdt"]), ("Elevacion4083_5", "4083"))
+        self.assertEqual(por_id["es-cn"]["dem_esperada"], "3600,3800")  # Teide (3713 m en el MDT05)
+        self.assertEqual((por_id["es-ib"]["wcs_cobertura"], por_id["es-ib"]["epsg_mdt"]), ("Elevacion25830_5", "25830"))
 
     def test_matriz_de_publicacion_nuevas_y_reutilizadas(self):
         previo = {"regiones": [{"id": "es-ib"}, {"id": "es-ct"}, {"id": "es-zz"}]}
@@ -363,9 +370,36 @@ class RelaysTest(unittest.TestCase):
             base = G.archivos_base(d)
             self.assertEqual(G.archivos_base(tempfile.gettempdir() + os.sep + "no-existe-" + str(os.getpid())), [])
         self.assertEqual([(a["id"], a["nombre"], a["opcional"]) for a in base], [("relays", "relays.json", True)])
+        self.assertEqual(G.validar_indice(G.construir_indice(CAT, {}, base)), [])
         idx = G.construir_indice(CAT, {}, base)
         self.assertEqual(idx["base"]["archivos"], base)
         self.assertEqual(G.validar_indice(idx), [])
+
+
+class BaseTest(unittest.TestCase):
+    def test_el_pack_base_lleva_mapa_valhalla_y_relays_con_nombres_es_base(self):
+        with tempfile.TemporaryDirectory() as d:
+            escribir(d, "mapa-es-base.pmtiles", b"mapa")
+            escribir(d, "valhalla-es-base.tar", b"valhalla")
+            escribir(d, "relays.json", b"{}")
+            escribir(d, "otro.bin", b"no")
+            base = G.archivos_base(d)
+        self.assertEqual([(a["id"], a["nombre"]) for a in base],
+                         [("mapa", "mapa-es-base.pmtiles"), ("valhalla", "valhalla-es-base.tar"), ("relays", "relays.json")])
+        self.assertEqual(G.validar_indice(G.construir_indice(CAT, {}, base)), [])
+
+    def test_la_base_copiada_de_la_release_anterior_debe_coincidir_con_su_indice(self):
+        with tempfile.TemporaryDirectory() as d:
+            escribir(d, "mapa-es-base.pmtiles", b"mapa")
+            escribir(d, "relays.json", b"{}")
+            previo = G.construir_indice(CAT, {}, G.archivos_base(d))
+            self.assertEqual(G.verificar_base(d, previo), [])
+            escribir(d, "mapa-es-base.pmtiles", b"cambiado")
+            self.assertTrue(any("mapa-es-base" in e for e in G.verificar_base(d, previo)))
+            os.remove(os.path.join(d, "mapa-es-base.pmtiles"))
+            self.assertTrue(any("falta" in e for e in G.verificar_base(d, previo)))
+            escribir(d, "valhalla-es-base.tar", b"nuevo no declarado")
+            self.assertTrue(any("valhalla-es-base" in e for e in G.verificar_base(d, previo)))
 
 
 if __name__ == "__main__":
