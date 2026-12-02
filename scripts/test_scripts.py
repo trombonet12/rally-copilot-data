@@ -414,6 +414,63 @@ class ClasificacionBusquedaTest(unittest.TestCase):
         self.assertEqual(
             busqueda.nombres_de({"name": "Sant Elm", "name:es": "San Telmo"}), ["Sant Elm", "San Telmo"])
 
+    def test_topónimos_oficiales_bilingues_se_parten_en_sus_dos_formas(self):
+        self.assertEqual(busqueda.nombres_de({"name": "Donostia/San Sebastián"}), ["Donostia", "San Sebastián"])
+        self.assertEqual(busqueda.nombres_de({"name": "A Coruña / La Coruña"}), ["A Coruña", "La Coruña"])
+        self.assertEqual(busqueda.nombres_de({"name": "Ourense", "name:es": "Orense", "name:gl": "Ourense"}),
+                         ["Ourense", "Orense"])
+        self.assertEqual(
+            busqueda.nombres_de({"name": "Iruña", "name:es": "Pamplona", "name:eu": "Iruña"}), ["Iruña", "Pamplona"])
+        self.assertEqual(busqueda.nombres_de({"name": "Bilbao", "name:eu": "Bilbo"}), ["Bilbao", "Bilbo"])
+        # sin letras a un lado o un lado de un solo carácter: no es un nombre bilingüe
+        self.assertEqual(busqueda.nombres_de({"name": "Km 12/14"}), ["Km 12/14"])
+        self.assertEqual(busqueda.nombres_de({"name": "Plaza A/B"}), ["Plaza A/B"])
+        # alt_name solo en lugares; las formas repetidas (por nombre normalizado) salen una vez
+        self.assertEqual(busqueda.nombres_de({"name": "Vitoria-Gasteiz", "place": "city", "alt_name": "Vitoria;Gasteiz"}),
+                         ["Vitoria-Gasteiz", "Vitoria", "Gasteiz"])
+        self.assertEqual(busqueda.nombres_de({"name": "Calle Mayor", "alt_name": "Mayor"}), ["Calle Mayor"])
+        self.assertEqual(busqueda.nombres_de({"name": "Donostia/San Sebastián", "name:es": "San Sebastián"}),
+                         ["Donostia", "San Sebastián"])
+
+    def test_palabras_de_ignora_signos_sueltos_y_busca_por_cualquiera_de_las_formas(self):
+        self.assertEqual(busqueda.palabras_de("Donostia / San Sebastián"), ["donostia", "san", "sebastian"])
+        self.assertEqual(busqueda.palabras_de("Rúa do Hórreo", "A Coruña"), ["rua", "do", "horreo", "coruna"])
+
+    def test_vacias_regionales_son_opcionales_y_no_tocan_la_lista_de_la_app(self):
+        self.assertTrue(busqueda.PALABRAS_VACIAS.isdisjoint(busqueda.PALABRAS_VACIAS_REGIONALES - {"e"}))
+        self.assertEqual(sorted(busqueda.PALABRAS_VACIAS_REGIONALES),
+                         sorted("o os do da das na nas ao aos eta e".split()))
+        regionales = busqueda.PALABRAS_VACIAS | busqueda.PALABRAS_VACIAS_REGIONALES
+        self.assertEqual(busqueda.palabras_de("Rúa do Hórreo"), ["rua", "do", "horreo"])
+        self.assertEqual(busqueda.palabras_de("Rúa do Hórreo", vacias=regionales), ["rua", "horreo"])
+        self.assertIn("dos", busqueda.palabras_de("Calle Dos de Mayo", vacias=regionales))
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = os.path.join(carpeta, "b.sqlite")
+            busqueda.escribir_sqlite(ruta, [("Rúa do Hórreo", "highway:residential", "calle", "Santiago", 42.88, -8.54, 15)],
+                                     vacias=regionales)
+            con = sqlite3.connect(ruta)
+            try:
+                self.assertEqual([r[0] for r in con.execute("SELECT palabra FROM palabras ORDER BY palabra")],
+                                 ["horreo", "rua", "santiago"])
+            finally:
+                con.close()
+
+    def test_el_nombre_bilingue_da_filas_buscables_por_cada_forma(self):
+        filas = [(n, "place:city", "ciudad", "Donostia / San Sebastián", 43.32, -1.98, 100)
+                 for n in busqueda.nombres_de({"name": "Donostia/San Sebastián", "place": "city"})]
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = os.path.join(carpeta, "b.sqlite")
+            busqueda.escribir_sqlite(ruta, filas)
+            con = sqlite3.connect(ruta)
+            try:
+                for consulta, esperado in (("donos", "Donostia"), ("san sebas", "San Sebastián")):
+                    sql = "SELECT nombre FROM lugares WHERE nombre_norm >= ? AND nombre_norm < ?"
+                    self.assertEqual([r[0] for r in con.execute(sql, (consulta, consulta[:-1] + chr(ord(consulta[-1]) + 1)))],
+                                     [esperado])
+                self.assertEqual(con.execute("SELECT count(*) FROM palabras WHERE palabra = '/'").fetchone()[0], 0)
+            finally:
+                con.close()
+
     def test_limpio_quita_tabuladores_y_espacios_repetidos(self):
         self.assertEqual(busqueda.limpio("Carrer\tMajor   12"), "Carrer Major 12")
         self.assertEqual(busqueda.limpio(None), "")

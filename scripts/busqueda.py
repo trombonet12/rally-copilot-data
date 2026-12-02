@@ -3,7 +3,8 @@
 Uso: python -I scripts/busqueda.py mallorca.osm.pbf busqueda-mallorca.sqlite [--limites limites.osm.pbf]
 
 Tabla `lugares` (`PRAGMA user_version` = 2), indice `lugares_nombre_norm` sobre `nombre_norm`:
-  nombre        TEXT. Nombre tal cual en OSM (`name`, y `name:es` si difiere)
+  nombre        TEXT. Nombre tal cual en OSM: una fila por forma (`name`, partido por «/» si es bilingüe como «Donostia/San
+                Sebastián»; `name:es`, `name:eu` y `name:gl` si difieren; `alt_name` en lugares) — ver `nombres_de`
   nombre_norm   TEXT. Nombre normalizado para buscar (ver `nombre_norm`)
   tipo          TEXT. `clave:valor` de OSM: place:city, highway:residential, natural:beach, amenity:restaurant...
                 (`clave` sola si el valor es `yes`)
@@ -30,6 +31,9 @@ que solo conocen `lugares` la ignoran.
     AND rowid IN (SELECT lugar FROM palabras WHERE palabra >= 'espa' AND palabra < 'espb') ORDER BY importancia DESC;
   Palabras vacias (no se indexan; la app las descarta de la consulta con la misma lista, `PALABRAS_VACIAS`):
   de, del, la, el, les, los, las, d, l, s, sa, es, en, i, y, a, al
+
+  Euskera y gallego: sus articulos y preposiciones (`PALABRAS_VACIAS_REGIONALES`: o os do da das na nas ao aos eta e) se
+  indexan salvo con `--vacias-regionales` (la app debe descartarlos igual: activarlo con H44). Los signos sueltos («/») nunca se indexan.
 
 Funcion `nombre_norm(texto)` (la app la replica en Kotlin con los mismos casos de test; ver test_scripts.py):
   1. minusculas (`str.lower`)
@@ -61,6 +65,7 @@ las partes puras corran sin el.
 import argparse
 import math
 import os
+import re
 import sqlite3
 import sys
 import unicodedata
@@ -111,6 +116,12 @@ IMPORTANCIA_VIA_DEFECTO = 10
 VERSION_ESQUEMA = 2
 # Palabras que no se indexan en `palabras` (articulos y preposiciones catalanes/castellanas, ya normalizadas).
 PALABRAS_VACIAS = frozenset({"de", "del", "la", "el", "les", "los", "las", "d", "l", "s", "sa", "es", "en", "i", "y", "a", "al"})
+# Articulos y preposiciones del gallego y del euskera (ya normalizados). NO forman parte de PALABRAS_VACIAS (la app descarta de
+# la consulta solo esa lista: si aqui dejaran de indexarse, «rua do horreo» no encontraria nada hasta que la app las conozca).
+# `--vacias-regionales` las suma; activarlo solo cuando la app lleve la misma lista (H44). `dos`, `no` y `nos` quedan fuera
+# a proposito: son numeral y negacion castellanos («Calle Dos de Mayo»).
+PALABRAS_VACIAS_REGIONALES = frozenset({"o", "os", "do", "da", "das", "na", "nas", "ao", "aos", "eta", "e"})
+NOMBRES_ALTERNATIVOS = ("name:es", "name:eu", "name:gl")  # ademas de `name`; `alt_name` solo en lugares (`place`)
 RADIO_DEDUP_M = 100.0
 CATEGORIAS_FIJAS = {"ciudad", "pueblo", "aldea", "barrio", "paraje", "calle"}
 
@@ -129,25 +140,49 @@ def nombre_norm(texto: str) -> str:
     return " ".join(t.translate(_APOSTROFOS_Y_GUIONES).split())
 
 
-def palabras_de(*textos: str) -> list[str]:
-    """Palabras normalizadas distintas (en orden de aparicion) de los textos, sin `PALABRAS_VACIAS`."""
+def palabras_de(*textos: str, vacias=PALABRAS_VACIAS) -> list[str]:
+    """Palabras normalizadas distintas (en orden de aparicion) de los textos, sin `vacias` ni signos sueltos como «/»."""
     vistas: dict[str, None] = {}
     for texto in textos:
         for palabra in nombre_norm(texto).split():
-            if palabra not in PALABRAS_VACIAS:
+            if palabra not in vacias and any(c.isalnum() for c in palabra):
                 vistas.setdefault(palabra)
     return list(vistas)
 
 
+def partir_bilingue(nombre: str) -> list[str]:
+    """«Donostia/San Sebastián» -> [«Donostia», «San Sebastián»]; «A Coruña / La Coruña» -> [«A Coruña», «La Coruña»].
+
+    Los topónimos oficiales bilingües (País Vasco, Navarra, Galicia, Comunitat Valenciana...) llevan las dos formas en `name`
+    separadas por «/». Solo se parte si cada lado tiene letras y al menos dos caracteres («Km 12/14» no se toca)."""
+    partes = [p.strip() for p in re.split(r"\s*/\s*", nombre)]
+    if len(partes) > 1 and all(len(p) >= 2 and any(c.isalpha() for c in p) for p in partes):
+        return partes
+    return [nombre]
+
+
 def nombres_de(etiquetas) -> list[str]:
-    """`name` y, si difiere de verdad, `name:es` (el mapa muestra los nombres en español)."""
+    """Formas del nombre para buscar: `name` (partido si es bilingüe «A/B»), `name:es`, `name:eu` y `name:gl` si difieren
+    de verdad y, en lugares (`place`), `alt_name` (separado por «;»). Sin repetidos (por nombre normalizado)."""
     nombre = limpio(etiquetas.get("name"))
     if not nombre:
         return []
-    nombres = [nombre]
-    alternativo = limpio(etiquetas.get("name:es"))
-    if alternativo and nombre_norm(alternativo) != nombre_norm(nombre):
-        nombres.append(alternativo)
+    candidatos = partir_bilingue(nombre)
+    for clave in NOMBRES_ALTERNATIVOS:
+        alternativo = limpio(etiquetas.get(clave))
+        if alternativo:
+            candidatos.extend(partir_bilingue(alternativo))
+    if etiquetas.get("place"):
+        for alt in (etiquetas.get("alt_name") or "").split(";"):
+            if limpio(alt):
+                candidatos.extend(partir_bilingue(limpio(alt)))
+    nombres: list[str] = []
+    vistos: set[str] = set()
+    for c in candidatos:
+        n = nombre_norm(c)
+        if n and n not in vistos:
+            vistos.add(n)
+            nombres.append(c)
     return nombres
 
 
@@ -356,7 +391,7 @@ def municipio_de(lon: float, lat: float, municipios) -> str:
 # Salida SQLite
 # ---------------------------------------------------------------------------------------------------------------
 
-def escribir_sqlite(ruta: str, filas) -> int:
+def escribir_sqlite(ruta: str, filas, vacias=PALABRAS_VACIAS) -> int:
     """Escribe `lugares` y `palabras` en `ruta` (via un temporal y os.replace). Devuelve el numero de filas.
 
     Cada fila: (nombre, tipo, categoria, municipio, lat, lon, importancia); `nombre_norm`, `municipio_norm` y las
@@ -386,7 +421,7 @@ def escribir_sqlite(ruta: str, filas) -> int:
             )
             con.executemany(
                 "INSERT INTO palabras (palabra, lugar) VALUES (?, ?)",
-                ((p, cursor.lastrowid) for p in palabras_de(f[0], f[3])),
+                ((p, cursor.lastrowid) for p in palabras_de(f[0], f[3], vacias=vacias)),
             )
         con.execute("CREATE INDEX lugares_nombre_norm ON lugares (nombre_norm)")
         con.execute(f"PRAGMA user_version = {VERSION_ESQUEMA}")
@@ -496,7 +531,7 @@ def _crear_handlers():
     return Limites, Lugares
 
 
-def generar(entrada: str, salida: str, limites_pbf: str | None = None) -> int:
+def generar(entrada: str, salida: str, limites_pbf: str | None = None, vacias=PALABRAS_VACIAS) -> int:
     """Lee los PBF y escribe el SQLite. Devuelve 0 si todo va bien."""
     Limites, Lugares = _crear_handlers()
     limites = Limites()
@@ -518,7 +553,7 @@ def generar(entrada: str, salida: str, limites_pbf: str | None = None) -> int:
     print(f"POIs de multipoligono: {len(areas)} (repetidos descartados: {len(lugares.filas_area) - len(areas)})")
     filas = sorted(filas | set(areas), key=lambda f: (-f[6], f[0], f[3], f[1]))
 
-    total = escribir_sqlite(salida, filas)
+    total = escribir_sqlite(salida, filas, vacias)
     por_tipo: dict[str, int] = {}
     for f in filas:
         clave = f[2] if f[2] in CATEGORIAS_FIJAS else "poi"
@@ -534,8 +569,11 @@ def main() -> int:
     p.add_argument("entrada", help="PBF de Mallorca")
     p.add_argument("salida", help="busqueda-mallorca.sqlite")
     p.add_argument("--limites", help="PBF con las relaciones admin_level=8 y sus miembros (por defecto, la entrada)")
+    p.add_argument("--vacias-regionales", action="store_true",
+                   help="no indexa tampoco los articulos y preposiciones gallegos y vascos (solo con la app al dia)")
     args = p.parse_args()
-    return generar(args.entrada, args.salida, args.limites)
+    vacias = PALABRAS_VACIAS | PALABRAS_VACIAS_REGIONALES if args.vacias_regionales else PALABRAS_VACIAS
+    return generar(args.entrada, args.salida, args.limites, vacias)
 
 
 if __name__ == "__main__":
