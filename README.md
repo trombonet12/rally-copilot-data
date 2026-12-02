@@ -64,6 +64,19 @@ del repo de la app.
   el de Mallorca (versión 1) se migra solo. `es-ib` hereda en su primera release los ids de la rejilla de Mallorca.
 - **Regiones no regeneradas**: si una ejecución solo regenera unas regiones, las demás se copian de la release anterior verificando su
   SHA-256 contra su `regiones.json`, para que no desaparezcan de la release `latest`.
+- **Pack base `es-base`** (job `base`, solo con el input `base` o `BASE_ES=true`; si no, `cerrar` copia el de la release anterior verificando su
+  SHA-256): `mapa-es-base.pmtiles` (Planetiler z0–z8 de España + Canarias, sin `pois`, `buildings` ni `transit`) y `valhalla-es-base.tar` (Valhalla
+  solo con motorway, trunk, primary y secondary: niveles 0 y 1) más `relays.json`; van en `base.archivos` con `id` `mapa`, `valhalla` y `relays`.
+  Estimado (sin medir): mapa 5–15 MB, Valhalla 100–180 MB. VERIFICAR en la primera ejecución: RAM de Planetiler con el PBF de 1,5 GB y el disco.
+- **Canarias**: usa el MDT05 en REGCAN95 / UTM 28N (`Elevacion4083_5`, EPSG:4083; cobertura y extensión comprobadas con el WCS; `mdt` en el
+  catálogo). `relieve.sh` (`WCS_COBERTURA`, `EPSG_MDT`) y `vias_notas.py perfil` (lee el CRS del propio VRT) reproyectan solos. Teide: 3713 m en el MDT.
+- **Relieve de regiones grandes (preparado, sin cablear)**: `relieve.sh` hace un DEM único (inviable para Andalucía: miles de millones de píxeles).
+  `scripts/relieve_plan.py` calcula el plan por trozos (una tesela de z9 con su DEM de z13 de 8192² px = 256 MB; Andalucía = 54 trozos): WCS, warp,
+  teselas z9–z13 añadidas al MBTiles y curvas por trozo, y z7–z8 al final desde las de z9 (ver su cabecera). Falta cablearlo en `relieve.sh`
+  y probarlo con GDAL; hasta entonces solo las regiones con `altura` en el catálogo (es-ib, es-cn) generan relieve.
+- **Búsqueda**: `busqueda.py` parte los topónimos bilingües «A/B» en una fila por forma (`Donostia/San Sebastián`, `A Coruña/La Coruña`), añade
+  `name:eu`, `name:gl` y, en lugares, `alt_name`, y no indexa signos sueltos como «/». Los artículos y preposiciones gallegos y vascos
+  (`PALABRAS_VACIAS_REGIONALES`) solo se descartan con `--vacias-regionales`: la app debe descartar la misma lista (H44).
 - Local: `python -I scripts/pk.py --pbf es-ib.osm.pbf --salida pk-es-ib.tsv --region es-ib`, igual con `radares.py` y `rejilla.py`.
 
 ### Teselas de enrutado (Valhalla)
@@ -311,6 +324,7 @@ fijadas por SHA y las actualiza Dependabot cada mes.
 - `scripts/valhalla.sh`: genera `valhalla-mallorca.tar` con la imagen Docker oficial de Valhalla.
 - `scripts/voz.py`: baja el paquete de la voz Sharvard de sherpa-onnx, verifica su SHA-256 y publica solo `voz-sharvard.onnx` y `voz-sharvard-tokens.txt`.
 - `scripts/regiones.py`: catálogo de regiones (`datos/regiones-es.json`), contornos, matrices del workflow, `regiones.json` (sha256, partes de ≥ 2 GiB) y validación de `relays.json`.
+- `scripts/relieve_plan.py`: plan de trozos para el relieve de regiones grandes (aún sin cablear en `relieve.sh`).
 - `scripts/contornos.py`: rellena `bbox` y `contorno` del catálogo con los límites de OSM (herramienta de una sola vez; usa Nominatim).
 - `datos/regiones-es.json`, `datos/relays.json`: catálogo de regiones y relays de Nostr (estáticos, versionados).
 - `scripts/manifest.py`: escribe `manifest.json` y, si hay archivos separados (z17), `manifest-extra.json` (los opcionales ausentes se omiten).
