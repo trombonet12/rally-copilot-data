@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Genera valhalla-mallorca.tar (teselas de enrutado Valhalla) a partir del PBF recortado de Mallorca.
+# Con VALHALLA_TAR=valhalla-es-ib.tar genera el de otra region a partir de su PBF.
 #
 # Uso: VALHALLA_IMAGE=ghcr.io/valhalla/valhalla:3.9.1@sha256:<digest> bash scripts/valhalla.sh <mallorca.osm.pbf> <carpeta-salida>
 #
@@ -19,7 +20,7 @@ salida="${2:?Uso: valhalla.sh <mallorca.osm.pbf> <carpeta-salida>}"
 : "${VALHALLA_IMAGE:?Falta VALHALLA_IMAGE}"
 trabajo="${VALHALLA_TRABAJO:-trabajo/valhalla}"
 nombre_pbf="$(basename "$pbf")"
-nombre_tar="valhalla-mallorca.tar"
+nombre_tar="${VALHALLA_TAR:-valhalla-mallorca.tar}"
 
 [ -f "$pbf" ] || { echo "::error::No existe $pbf"; exit 1; }
 

@@ -217,7 +217,7 @@ def cmd_etiquetas(pbf, destino):
     return 0
 
 
-def cmd_perfil(vias_gz, vrt, etiquetas, destino):
+def cmd_perfil(vias_gz, vrt, etiquetas, destino, altura_min=300.0, altura_max=1600.0):
     from collections import OrderedDict
 
     import numpy as np
@@ -308,8 +308,10 @@ def cmd_perfil(vias_gz, vrt, etiquetas, destino):
         print("::error::No se ha generado ningún perfil", file=sys.stderr)
         return 1
     # Sanidad: Mallorca tiene carreteras a más de 800 m y ninguna por encima de 1600 m. Un CRS mal puesto da 0 o basura.
-    if estado["fuera"] > 0.05 * muestras or not 300.0 <= estado["maxima"] <= 1600.0:
-        print("::error::El perfil no es creíble (muestras fuera del MDT o altura máxima fuera de 300-1600 m)", file=sys.stderr)
+    # Otras regiones pasan su propio rango (--altura-min/--altura-max): la altura máxima de sus carreteras debe caer en él.
+    if estado["fuera"] > 0.05 * muestras or not altura_min <= estado["maxima"] <= altura_max:
+        print(f"::error::El perfil no es creíble (muestras fuera del MDT o altura máxima fuera de {altura_min:g}-{altura_max:g} m)",
+              file=sys.stderr)
         return 1
     return 0
 
@@ -325,10 +327,12 @@ def main():
     f.add_argument("vrt")
     f.add_argument("etiquetas")
     f.add_argument("destino")
+    f.add_argument("--altura-min", type=float, default=300.0, help="mínimo creíble de la altura máxima de las vías (m)")
+    f.add_argument("--altura-max", type=float, default=1600.0, help="máximo creíble de la altura máxima de las vías (m)")
     a = p.parse_args()
     if a.orden == "etiquetas":
         return cmd_etiquetas(a.pbf, a.destino)
-    return cmd_perfil(a.vias, a.vrt, a.etiquetas, a.destino)
+    return cmd_perfil(a.vias, a.vrt, a.etiquetas, a.destino, a.altura_min, a.altura_max)
 
 
 if __name__ == "__main__":

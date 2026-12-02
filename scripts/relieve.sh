@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Genera relieve-mallorca.pmtiles (Terrarium) y curvas-mallorca.pmtiles (curvas de nivel) a partir del MDT05 del IGN.
+# Genera relieve-$sufijo.pmtiles (Terrarium) y curvas-$sufijo.pmtiles (curvas de nivel) a partir del MDT05 del IGN.
 #
 # Uso: BBOX=2.30,39.26,3.50,39.97 bash scripts/relieve.sh <carpeta-salida>
+#   Variables opcionales: SUFIJO (por defecto `mallorca`; con una region, `es-ib`: relieve-es-ib.pmtiles y curvas-es-ib.pmtiles)
+#   ALTURA_MAX_M (por defecto 2500; la peninsula necesita 3500 por Sierra Nevada y los Pirineos) y ALTURA_ESPERADA_M
+#   (`min,max` en m de la altura maxima del DEM; por defecto 1300,1600 = Mallorca, Puig Major 1445 m).
 #
 # Requiere (apt en ubuntu-24.04): gdal-bin, python3-gdal, python3-numpy, tippecanoe; y `pmtiles` en el PATH.
 #
@@ -10,12 +13,12 @@
 #      BLOQUE_M metros y los junta en un VRT. Si el WCS no responde, falla (no hay otra fuente).
 #   2. Python con GDAL: remuestrea el VRT a EPSG:3857 en la rejilla de teselas de 512 px de z13 (media), sanea los
 #      valores invalidos (mar = 0 m) y escribe teselas Terrarium PNG de ZMIN a ZMAX (alturas redondeadas a 0,25 m;
-#      las teselas sin tierra no se escriben) en un MBTiles -> `pmtiles convert` -> relieve-mallorca.pmtiles.
+#      las teselas sin tierra no se escriben) en un MBTiles -> `pmtiles convert` -> relieve-$sufijo.pmtiles.
 #      El remuestreo de cada zoom se hace sobre la altura en coma flotante ANTES de codificar (promediar los bytes
 #      RGB de un Terrarium ya codificado daria alturas falsas).
 #   3. `gdal_contour -i 10` sobre ese mismo DEM (atributos `ele` entero e `indice` = 1 si es multiplo de 50), sin la
 #      curva 0 (duplicaria la costa). Dos teselados con tippecanoe (capa `curvas`): las de 50 m desde z11 y las
-#      demas desde z12; `tile-join` los une -> `pmtiles convert` -> curvas-mallorca.pmtiles.
+#      demas desde z12; `tile-join` los une -> `pmtiles convert` -> curvas-$sufijo.pmtiles.
 #
 # El zoom del relieve (7-13) y las curvas (11-14) deben coincidir con las fuentes de scripts/estilo.mjs.
 # Atribucion: MDT05 CC-BY 4.0 scne.es (IGN).
@@ -25,6 +28,9 @@ salida="${1:?Uso: relieve.sh <carpeta-salida>}"
 : "${BBOX:?Falta BBOX (oeste,sur,este,norte)}"
 
 trabajo="${RELIEVE_TRABAJO:-trabajo/relieve}"
+sufijo="${SUFIJO:-mallorca}"
+altura_max="${ALTURA_MAX_M:-2500}"
+altura_esperada="${ALTURA_ESPERADA_M:-1300,1600}"
 wcs="${WCS_URL:-https://servicios.idee.es/wcs-inspire/mdt}"
 cobertura="${WCS_COBERTURA:-Elevacion25830_5}"
 bloque_m="${BLOQUE_M:-20000}"
@@ -102,7 +108,7 @@ gdalbuildvrt -q "$trabajo/mdt05.vrt" "$trabajo"/bloques/*.tif
 
 # --- 2. Relieve Terrarium -------------------------------------------------------------------------------------------
 "$python_gdal" -I - "$trabajo/mdt05.vrt" "$trabajo/dem-z${zmax_relieve}.tif" "$trabajo/relieve.mbtiles" "$BBOX" \
-  "$zmin_relieve" "$zmax_relieve" "$atribucion" << 'PY'
+  "$zmin_relieve" "$zmax_relieve" "$atribucion" "$altura_max" "$altura_esperada" << 'PY'
 import math
 import sqlite3
 import sys
@@ -111,13 +117,14 @@ import numpy as np
 from osgeo import gdal
 
 gdal.UseExceptions()
-vrt, dem_ruta, mbtiles, bbox, zmin, zmax, atribucion = sys.argv[1:8]
+vrt, dem_ruta, mbtiles, bbox, zmin, zmax, atribucion, altura_max, altura_esperada = sys.argv[1:10]
+esperada_min, esperada_max = (float(v) for v in altura_esperada.split(","))
 zmin, zmax = int(zmin), int(zmax)
 oeste, sur, este, norte = (float(v) for v in bbox.split(","))
 
 ORIGEN = 20037508.342789244  # pi * 6378137
 TAM = 512
-ALTURA_MIN, ALTURA_MAX = -100.0, 2500.0  # fuera de este rango = sin dato (el mar vale 0)
+ALTURA_MIN, ALTURA_MAX = -100.0, float(altura_max)  # fuera de este rango = sin dato (el mar vale 0)
 
 
 def merc(lon, lat):
@@ -176,9 +183,9 @@ banda_d.FlushCache()
 destino = None
 origen = None
 print(f"DEM saneado: altura maxima {maximo:.1f} m; pixeles sin dato (puestos a 0): {invalidos}", flush=True)
-# Sanidad: el Puig Major (1445 m) es el punto mas alto de Mallorca.
-if not 1300.0 <= maximo <= 1600.0:
-    print(f"::error::Altura maxima {maximo:.1f} m fuera de lo esperable para Mallorca (1300-1600 m)", file=sys.stderr)
+# Sanidad: el Puig Major (1445 m) es el punto mas alto de Mallorca (y de Baleares). Cada region pasa su rango.
+if not esperada_min <= maximo <= esperada_max:
+    print(f"::error::Altura maxima {maximo:.1f} m fuera de lo esperable ({esperada_min:g}-{esperada_max:g} m)", file=sys.stderr)
     sys.exit(1)
 
 ds = gdal.Open(dem_ruta)
@@ -261,9 +268,9 @@ con.close()
 print(f"relieve: {total} teselas z{zmin}-z{zmax}")
 PY
 
-rm -f "$trabajo/dem-z${zmax_relieve}.tif.bruto.tif" "$trabajo/relieve-mallorca.pmtiles"
-pmtiles convert "$trabajo/relieve.mbtiles" "$trabajo/relieve-mallorca.pmtiles"
-pmtiles show "$trabajo/relieve-mallorca.pmtiles"
+rm -f "$trabajo/dem-z${zmax_relieve}.tif.bruto.tif" "$trabajo/relieve-$sufijo.pmtiles"
+pmtiles convert "$trabajo/relieve.mbtiles" "$trabajo/relieve-$sufijo.pmtiles"
+pmtiles show "$trabajo/relieve-$sufijo.pmtiles"
 
 # --- 3. Curvas de nivel -----------------------------------------------------------------------------------------------
 dem="$trabajo/dem-z${zmax_relieve}.tif"
@@ -295,13 +302,13 @@ tippecanoe -q -f -P -l curvas -Z"$zmin_curvas_finas" -z"$zmax_curvas" --drop-den
   -o "$trabajo/curvas-fina.mbtiles" "$trabajo/curvas-fina.geojsonl"
 tile-join -q -f -o "$trabajo/curvas.mbtiles" "$trabajo/curvas-indice.mbtiles" "$trabajo/curvas-fina.mbtiles"
 
-rm -f "$trabajo/curvas-mallorca.pmtiles"
-pmtiles convert "$trabajo/curvas.mbtiles" "$trabajo/curvas-mallorca.pmtiles"
-pmtiles show "$trabajo/curvas-mallorca.pmtiles"
+rm -f "$trabajo/curvas-$sufijo.pmtiles"
+pmtiles convert "$trabajo/curvas.mbtiles" "$trabajo/curvas-$sufijo.pmtiles"
+pmtiles show "$trabajo/curvas-$sufijo.pmtiles"
 
 # --- Resultado (solo se copia a la carpeta de salida si todo ha ido bien) -------------------------------------------------
-[ -s "$trabajo/relieve-mallorca.pmtiles" ] || fallo "relieve-mallorca.pmtiles esta vacio"
-[ -s "$trabajo/curvas-mallorca.pmtiles" ] || fallo "curvas-mallorca.pmtiles esta vacio"
-cp "$trabajo/relieve-mallorca.pmtiles" "$trabajo/curvas-mallorca.pmtiles" "$salida_abs/"
-echo "relieve-mallorca.pmtiles: $(stat -c %s "$salida_abs/relieve-mallorca.pmtiles") bytes"
-echo "curvas-mallorca.pmtiles: $(stat -c %s "$salida_abs/curvas-mallorca.pmtiles") bytes"
+[ -s "$trabajo/relieve-$sufijo.pmtiles" ] || fallo "relieve-$sufijo.pmtiles esta vacio"
+[ -s "$trabajo/curvas-$sufijo.pmtiles" ] || fallo "curvas-$sufijo.pmtiles esta vacio"
+cp "$trabajo/relieve-$sufijo.pmtiles" "$trabajo/curvas-$sufijo.pmtiles" "$salida_abs/"
+echo "relieve-$sufijo.pmtiles: $(stat -c %s "$salida_abs/relieve-$sufijo.pmtiles") bytes"
+echo "curvas-$sufijo.pmtiles: $(stat -c %s "$salida_abs/curvas-$sufijo.pmtiles") bytes"

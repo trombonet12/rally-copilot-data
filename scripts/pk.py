@@ -2,6 +2,10 @@
 
 Uso:
   python -I scripts/pk.py --pbf mallorca.osm.pbf --salida pk-mallorca.tsv [--recortar]
+  python -I scripts/pk.py --pbf es-ib.osm.pbf --salida pk-es-ib.tsv --region es-ib        (una región de España)
+
+Con `--region` el recuadro, el contorno (se descartan los hitos a más de 500 m fuera de él) y el mínimo de hitos salen de
+datos/regiones-es.json (scripts/regiones.py). Sin `--region`, todo como siempre (Mallorca).
 
 Fuente: nodos `highway=milestone` de OSM (pyosmium, como vias.py) con la carretera en `ref` («Ma-13»; con varias, separadas
 por `;`, sale una fila por cada una) y el punto kilométrico en `distance` (o, si falta, `pk`): «23», «44.8», «23 km», «23,5».
@@ -18,8 +22,11 @@ Un mismo hito mapeado dos veces (misma ref y km a menos de 15 m) sale una sola v
 
 import argparse
 import math
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I no añade la carpeta del script
 
 CABECERA = "#pk v1"
 COLUMNAS = ("ref", "km", "lat", "lon")
@@ -27,6 +34,7 @@ BBOX = (2.30, 39.26, 3.50, 39.97)  # oeste, sur, este, norte
 MIN_HITOS = 20
 KM_MAX = 400.0
 UMBRAL_DUPLICADO_M = 15.0
+MARGEN_REGION_M = 500.0  # un hito a menos de esto fuera del contorno simplificado de la región se conserva
 _KM = re.compile(r"^\s*(\d{1,3}(?:[.,]\d{1,3})?)\s*(?:km)?\s*$", re.IGNORECASE)
 
 
@@ -137,13 +145,24 @@ def main() -> int:
     p.add_argument("--salida", required=True)
     p.add_argument("--recortar", action="store_true",
                    help="descarta lo de fuera del bbox en vez de fallar (para un PBF sin recortar)")
+    p.add_argument("--region", help="id de región (es-ib...): recuadro, contorno y mínimo del catálogo de regiones")
+    p.add_argument("--catalogo", default=None, help="catálogo de regiones (por defecto datos/regiones-es.json)")
     args = p.parse_args()
 
+    bbox, minimo, region = BBOX, MIN_HITOS, None
+    if args.region:
+        import regiones  # noqa: PLC0415
+
+        region = regiones.region_de(regiones.cargar_catalogo(args.catalogo or regiones.CATALOGO_DEFECTO), args.region)
+        w, s, e, n = region["bbox"]  # + 0,01° (~1 km): la tolerancia del contorno (MARGEN_REGION_M) puede sacar un hito del recuadro
+        bbox, minimo = (w - 0.01, s - 0.01, e + 0.01, n + 0.01), regiones.minimos_de(region)["hitos"]
     hitos = leer_osm(args.pbf)
-    if args.recortar:
+    if region:
+        hitos = [h for h in hitos if regiones.contiene(region, h["lat"], h["lon"], MARGEN_REGION_M)]
+    elif args.recortar:
         hitos = [h for h in hitos if en_bbox(h["lat"], h["lon"])]
     hitos = deduplicar(sorted(hitos, key=_clave))
-    errores = validar(hitos)
+    errores = validar(hitos, bbox, minimo)
     print(f"hitos: {len(hitos)}; carreteras: {len({h['ref'] for h in hitos})}")
     if errores:
         for e in errores[:10]:

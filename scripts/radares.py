@@ -3,6 +3,10 @@
 Uso:
   python -I scripts/radares.py --pbf mallorca.osm.pbf --dgt radares.xml --salida radares-mallorca.tsv \
       [--cinemometros datos/cinemometros-mallorca.tsv] [--recortar]
+  python -I scripts/radares.py --pbf es-ib.osm.pbf --dgt radares.xml --salida cinemometros-es-ib.tsv --region es-ib
+
+Con `--region` el recuadro, el contorno (DGT y OSM se filtran a él, con 500 m de margen) y el mínimo de radares fijos salen
+de datos/regiones-es.json (scripts/regiones.py). El formato es el mismo `#radares v1`. Sin `--region`, todo como siempre.
 
 Fuentes (todas opcionales salvo que haya al menos 5 radares fijos en total):
   - DGT: XML DATEX II v1 de «radares» del NAP (cabinas de cinemómetro y tramos de velocidad media), filtrado al bbox.
@@ -31,6 +35,8 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I no añade la carpeta del script
+
 CABECERA = "#radares v1"
 COLUMNAS = ("tipo", "id", "lat", "lon", "rumbo", "limite_kmh", "tramo_id", "fuente")
 FIJO, TRAMO_INICIO, TRAMO_FIN, ZONA_MOVIL = "FIJO", "TRAMO_INICIO", "TRAMO_FIN", "ZONA_MOVIL"
@@ -41,6 +47,7 @@ UMBRAL_DEDUP_M = 50.0
 # Mallorca; la siguiente cámara más cercana está a más de 290 m), así que con 50 m se quedarían 6 duplicadas.
 UMBRAL_DGT_OSM_M = 100.0
 MIN_FIJOS = 5
+MARGEN_REGION_M = 500.0  # un radar a menos de esto fuera del contorno simplificado de la región se conserva
 # Un FIJO de OSM con from/to a menos de esto no da un rumbo fiable.
 MIN_RUMBO_M = 40.0
 _N = "{http://datex2.eu/schema/1_0/1_0}"
@@ -413,20 +420,35 @@ def main() -> int:
     p.add_argument("--salida", required=True)
     p.add_argument("--recortar", action="store_true",
                    help="descarta lo de OSM fuera del bbox en vez de fallar (para un PBF sin recortar)")
+    p.add_argument("--region", help="id de región (es-ib...): recuadro, contorno y mínimo del catálogo de regiones")
+    p.add_argument("--catalogo", default=None, help="catálogo de regiones (por defecto datos/regiones-es.json)")
     args = p.parse_args()
+
+    bbox, minimo_fijos, region = BBOX, MIN_FIJOS, None
+    if args.region:
+        import regiones  # noqa: PLC0415
+
+        region = regiones.region_de(regiones.cargar_catalogo(args.catalogo or regiones.CATALOGO_DEFECTO), args.region)
+        w, s, e, n = region["bbox"]  # + 0,01° (~1 km): la tolerancia del contorno puede sacar un radar del recuadro
+        bbox, minimo_fijos = (w - 0.01, s - 0.01, e + 0.01, n + 0.01), regiones.minimos_de(region)["fijos"]
+
+    def dentro(lat, lon):
+        return regiones.contiene(region, lat, lon, MARGEN_REGION_M) if region else en_bbox(lat, lon, bbox)
 
     dgt = []
     if args.dgt:
-        cabinas, tramos = leer_dgt(args.dgt)
+        cabinas, tramos = leer_dgt(args.dgt, bbox)
+        cabinas = [c for c in cabinas if dentro(c["lat"], c["lon"])]
+        tramos = [t for t in tramos if dentro(*t["ini"]) and dentro(*t["fin"])]
         cinemometros = leer_cinemometros(args.cinemometros) if os.path.isfile(args.cinemometros) else None
-        dgt = radares_dgt(cabinas, tramos, cinemometros)
+        dgt = radares_dgt(cabinas, tramos, cinemometros if region is None or region["id"] == "es-ib" else None)
     osm = []
     if args.pbf:
         osm = radares_osm(*leer_osm(args.pbf))
-        if args.recortar:
-            osm = [r for r in osm if en_bbox(r["lat"], r["lon"])]
+        if args.recortar or region:
+            osm = [r for r in osm if dentro(r["lat"], r["lon"])]
     radares = fusionar(dgt, osm)
-    errores = validar(radares)
+    errores = validar(radares, bbox, minimo_fijos)
     cuentas = {t: sum(1 for r in radares if r["tipo"] == t) for t in _ORDEN}
     print(f"DGT: {len(dgt)} filas; OSM: {len(osm)} filas; salida: {cuentas}")
     if errores:
