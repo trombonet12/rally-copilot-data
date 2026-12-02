@@ -5,6 +5,8 @@
 #   Variables opcionales: SUFIJO (por defecto `mallorca`; con una region, `es-ib`: relieve-es-ib.pmtiles y curvas-es-ib.pmtiles)
 #   ALTURA_MAX_M (por defecto 2500; la peninsula necesita 3500 por Sierra Nevada y los Pirineos) y ALTURA_ESPERADA_M
 #   (`min,max` en m de la altura maxima del DEM; por defecto 1300,1600 = Mallorca, Puig Major 1445 m).
+#   Canarias va en otro sistema de referencia: WCS_COBERTURA=Elevacion4083_5 EPSG_MDT=4083 (REGCAN95 / UTM 28N). Basta eso: GDAL
+#   lee el CRS del VRT y reproyecta a EPSG:3857 en el Warp. Cobertura y extension comprobadas con el WCS del IGN.
 #
 # Requiere (apt en ubuntu-24.04): gdal-bin, python3-gdal, python3-numpy, tippecanoe; y `pmtiles` en el PATH.
 #
@@ -31,6 +33,7 @@ trabajo="${RELIEVE_TRABAJO:-trabajo/relieve}"
 sufijo="${SUFIJO:-mallorca}"
 altura_max="${ALTURA_MAX_M:-2500}"
 altura_esperada="${ALTURA_ESPERADA_M:-1300,1600}"
+epsg_mdt="${EPSG_MDT:-25830}"
 wcs="${WCS_URL:-https://servicios.idee.es/wcs-inspire/mdt}"
 cobertura="${WCS_COBERTURA:-Elevacion25830_5}"
 bloque_m="${BLOQUE_M:-20000}"
@@ -74,15 +77,15 @@ etiquetas="$(grep -o 'axisLabels="[^"]*"' "$describe" | head -n 1 | sed 's/^axis
 read -r eje_x eje_y _ <<< "${etiquetas:-x y}"
 echo "Ejes del subconjunto: $eje_x $eje_y"
 
-# BBOX (lon/lat) -> recuadro en EPSG:25830 (UTM 30 extendido), con 500 m de margen.
+# BBOX (lon/lat) -> recuadro en el CRS del MDT (EPSG:25830 = UTM 30 extendido; 4083 en Canarias), con 500 m de margen.
 bbox_utm="$(printf '%s %s\n' "$oeste" "$sur" "$este" "$sur" "$oeste" "$norte" "$este" "$norte" \
-  | gdaltransform -s_srs '+proj=longlat +datum=WGS84 +no_defs' -t_srs EPSG:25830 -output_xy \
+  | gdaltransform -s_srs '+proj=longlat +datum=WGS84 +no_defs' -t_srs "EPSG:$epsg_mdt" -output_xy \
   | awk 'NR == 1 { x0 = x1 = $1; y0 = y1 = $2 }
          { if ($1 < x0) x0 = $1; if ($1 > x1) x1 = $1; if ($2 < y0) y0 = $2; if ($2 > y1) y1 = $2 }
          END { printf "%d %d %d %d\n", x0 - 500, y0 - 500, x1 + 500, y1 + 500 }')"
 read -r xmin ymin xmax ymax <<< "$bbox_utm"
-echo "Recuadro EPSG:25830: $xmin $ymin $xmax $ymax"
-[ "$xmax" -gt "$xmin" ] && [ "$ymax" -gt "$ymin" ] || fallo "Recuadro UTM invalido: $bbox_utm"
+echo "Recuadro EPSG:$epsg_mdt: $xmin $ymin $xmax $ymax"
+[ "$xmax" -gt "$xmin" ] && [ "$ymax" -gt "$ymin" ] || fallo "Recuadro invalido: $bbox_utm"
 
 n=0
 for ((y = ymin; y < ymax; y += bloque_m)); do

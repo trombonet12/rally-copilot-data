@@ -236,7 +236,10 @@ def cmd_perfil(vias_gz, vrt, etiquetas, destino, altura_min=300.0, altura_max=16
     wgs84 = osr.SpatialReference()
     wgs84.ImportFromEPSG(4326)
     utm = osr.SpatialReference()
-    utm.ImportFromEPSG(25830)
+    if ds.GetProjection():  # el CRS del propio VRT: EPSG:25830 (península y Baleares) o EPSG:4083 (Canarias)
+        utm.ImportFromWkt(ds.GetProjection())
+    else:
+        utm.ImportFromEPSG(25830)
     for s in (wgs84, utm):
         s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)  # lon/lat y este/norte
     transformacion = osr.CoordinateTransformation(wgs84, utm)
