@@ -1,7 +1,8 @@
 name: Datos Mallorca
 
 # Genera los datos offline de Mallorca (mapa vectorial, estilo, vias, indice de busqueda, relieve y curvas de nivel
-# del MDT05, teselas de enrutado Valhalla, radares DGT+OSM, voz Sharvard y, si toca, satelite PNOA z16 y z17) y los publica en una GitHub Release
+# del MDT05, teselas de enrutado Valhalla, radares DGT+OSM, hitos kilometricos, rejilla de tramos, voz Sharvard y, si toca,
+# satelite PNOA z16 y z17) y los publica en una GitHub Release
 # `datos-<AAAA.MM.DD>-<run>`. La app lee releases/latest/download/manifest.json.
 #
 # Cuatro jobs para que el codigo de terceros (Maven/Planetiler, npm, pip) nunca vea un token con escritura:
@@ -315,6 +316,41 @@ jobs:
           set -euo pipefail
           python -I scripts/vias.py trabajo/data/sources/mallorca.osm.pbf salida/vias-mallorca.tsv.gz
 
+      # Rejilla de tramos compartidos (H37): cada carretera con ref cortada en celdas fijas, iguales para todos los moviles
+      # (formato en la cabecera de scripts/rejilla.py). Usa las vias y los hitos de arriba y los `place` del PBF. Hereda los
+      # ids de la rejilla de la ultima release (se baja por la URL publica, sin token: el repo es publico) y el estado con
+      # los indices retirados (`rejilla-estado.json`, tambien un asset de la release); sin ellos (primera release) los ids
+      # nacen de cero. Falla el job si salen menos de 200 celdas o hay ids repetidos.
+      - name: Rejilla de tramos compartidos
+        run: |
+          set -euo pipefail
+          mkdir -p trabajo/rejilla-previa
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download"
+          previa=()
+          estado=()
+          if curl -fsSL --retry 3 --max-time 120 --max-filesize 20000000 \
+               -o trabajo/rejilla-previa/rejilla-mallorca.tsv.gz "$base/rejilla-mallorca.tsv.gz" \
+             && gzip -t trabajo/rejilla-previa/rejilla-mallorca.tsv.gz; then
+            previa=(--previa trabajo/rejilla-previa/rejilla-mallorca.tsv.gz)
+            echo "Rejilla previa descargada: los ids se heredan por geometria"
+          else
+            echo "::notice::Sin rejilla previa en la ultima release: los ids nacen de cero"
+          fi
+          if curl -fsSL --retry 3 --max-time 120 --max-filesize 20000000 \
+               -o trabajo/rejilla-previa/rejilla-estado.json "$base/rejilla-estado.json" \
+             && python -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' \
+               trabajo/rejilla-previa/rejilla-estado.json; then
+            estado=(--estado trabajo/rejilla-previa/rejilla-estado.json)
+          elif [ -f datos/rejilla-estado.json ]; then
+            estado=(--estado datos/rejilla-estado.json)
+          elif [ "${#previa[@]}" -gt 0 ]; then
+            echo "::warning::Hay rejilla previa pero no su estado: no se conocen los indices retirados de releases anteriores"
+          fi
+          python -I scripts/rejilla.py --vias salida/vias-mallorca.tsv.gz --pk salida/pk-mallorca.tsv \
+            --pbf trabajo/data/sources/mallorca.osm.pbf --salida salida/rejilla-mallorca.tsv.gz \
+            --estado-salida salida/rejilla-estado.json "${previa[@]}" "${estado[@]}"
+          ls -l salida/rejilla-mallorca.tsv.gz salida/rejilla-estado.json
+
       # Etiquetas para el motor de notas (puentes, tuneles, badenes, cruces...). El perfil de altura se anade despues
       # de descargar el MDT05 (paso «Perfil de altura de las vias»), que une todo en vias-notas-mallorca.tsv.gz.
       - name: Vias - etiquetas para las notas
@@ -615,6 +651,9 @@ jobs:
             echo "Archivos:"
             jq -r '.archivos[] | "- `\(.nombre)`: \((.bytes / 1048576 | floor)) MiB (versión \(.version))"' salida/manifest.json
             echo '- `manifest.json`: índice con SHA-256 que lee la app.'
+            if [ -f salida/rejilla-estado.json ]; then
+              echo '- `rejilla-estado.json`: indices de la rejilla ya usados (no lo lee la app; la siguiente release lo hereda).'
+            fi
             if [ -f salida/manifest-extra.json ]; then
               jq -r '.archivos[] | "- `\(.nombre)`: \((.bytes / 1048576 | floor)) MiB (versión \(.version)); opcional, solo en `manifest-extra.json`"' salida/manifest-extra.json
               echo '- `manifest-extra.json`: índice de los archivos opcionales que la app no baja por defecto (satélite z17).'

@@ -21,6 +21,7 @@ release y solo baja los que han cambiado.
 | `vias-notas-mallorca.tsv.gz` | Etiquetas de vías y nodos de OSM y perfil de altura (5 m) de cada vía, para las notas de rally (formato `#vias-notas v1`, ver abajo). Opcional (`id` `vias-notas`) | OpenStreetMap, MDT05 (IGN) |
 | `radares-mallorca.tsv` | Radares fijos, de tramo y zonas de radar móvil (formato `#radares v1`, ver abajo; pocos KB). Opcional (`id` `radares`) y **en `manifest.json`**, no en el extra | DGT (NAP), OpenStreetMap, informe de cinemómetros de la DGT |
 | `pk-mallorca.tsv` | Hitos kilometricos (`highway=milestone` con `ref` y `distance`) para decir el punto kilometrico en «donde estoy» (formato `#pk v1`, ver abajo; pocos KB). Opcional (`id` `pk`) y **en `manifest.json`** | OpenStreetMap |
+| `rejilla-mallorca.tsv.gz` | Rejilla de tramos compartidos: cada carretera con referencia cortada en celdas fijas (en pueblos y cruces, de 1 a 8 km), en los dos sentidos, con id estable, nombre, geometria y huella (formato `#rejilla-mallorca v1`, ver abajo; ~130 KB). Opcional (`id` `rejilla`) y **en `manifest.json`**. Junto a ella se publica `rejilla-estado.json` (indices ya usados; no va en el manifest ni lo lee la app) | OpenStreetMap |
 | `voz-sharvard.onnx` y `voz-sharvard-tokens.txt` | Voz Sharvard (Piper es_ES, int8, 22 050 Hz, 21 MB): el modelo y sus tokens, sacados del paquete oficial de sherpa-onnx (`scripts/voz.py`, SHA-256 fijado). Rally Copilot no la empaqueta: la baja al elegirla. Opcionales (`id` `voz-sharvard` y `voz-sharvard-tokens`) y **en `manifest.json`** | Harvard sentences, Univ. de Edimburgo (CC BY 3.0); Piper |
 | `manifest.json` | Índice: versión, tamaño, SHA-256, URL y atribución de cada archivo | Generado |
 | `manifest-extra.json` | Mismo formato que `manifest.json`, solo con los archivos opcionales que las apps ya instaladas no deben bajar (hoy `satelite-z17`). Se omite si no hay ninguno | Generado |
@@ -178,6 +179,37 @@ hay que vaciar `SEPARADOS` en `scripts/manifest.py`, cuando ya no queden apps an
   ordenada por carretera, km y posicion: `ref` (como en OSM, `Ma-13`), `km` (decimal con punto) y `lat`/`lon` con 6 decimales.
 - Atribucion: © OpenStreetMap contributors (ODbL-1.0).
 
+### Rejilla de tramos compartidos (`rejilla-mallorca.tsv.gz`)
+
+- `scripts/rejilla.py` (job `build`, sin token; pyosmium solo para los `place` del PBF) parte de `vias-mallorca.tsv.gz`, de
+  `pk-mallorca.tsv` y del PBF. Cada carretera con `ref` («Ma-11;Ma-10» cuenta para las dos; normalizada a `ma-10`) se encadena
+  en cadenas continuas por sentido, se corta y se numera. Reglas: corte en cada cruce con otra carretera con ref (no cuentan
+  los tramos que van juntos ni los pasos a distinto nivel sin nodo comun; una rotonda cuenta si otra carretera con ref entra
+  en ella) y donde la via pasa a menos de 250 m (400 m si es `town`/`city`) de un `place=village|town|city`; las celdas de
+  < 1 km se funden con la vecina mas corta; las de > 8 km se parten en partes iguales; una cadena suelta de < 300 m se
+  descarta. Las calzadas separadas (`oneway`) solo tienen el sentido en que se circula.
+- Formato v1: UTF-8, tabuladores; linea 1 `#rejilla-mallorca v1`; una celda por linea:
+  `id  ref  sentido  nombre  pkDesde  pkHasta  longitudM  huella  traza`.
+  - `id` = `es.07.<ref en minusculas>.<c|d>.<nnn>` (`nnn`: indice de 3 digitos en sentido de marcha en la primera release).
+  - `ref` = la carretera como la escribe OSM; `sentido` = `C` (punto kilometrico creciente) o `D` (decreciente).
+  - `nombre` = «Ma-10 · Deià → Sóller»: nucleo (`city|town|village|hamlet`) o cruce mas cercano a cada extremo, en sentido de
+    marcha; sin ninguno a menos de 5 km, «km 12,3»; sin PK, «inicio» / «final».
+  - `pkDesde`/`pkHasta`: km con 1 decimal (punto decimal) al inicio y al final **en sentido de marcha** (en `D`, `pkDesde` >
+    `pkHasta`); vacios si la carretera no tiene al menos 2 hitos. Se interpola entre hitos y se extrapola con la pendiente
+    del extremo (acotada a 0,9-1,1 km por km, hasta 40 km). El sentido `C` sale del PK; sin PK, `C` va hacia el este.
+  - `longitudM`: entero. `huella`: 12 hex del SHA-256 de la traza simplificada (Douglas-Peucker 5 m) escrita como
+    `lat,lon;lat,lon;…` con 5 decimales; cambia solo si la geometria cambia de verdad. `traza`: esa misma traza simplificada
+    como polyline de Google con precision 1e6 (la de `Polyline6` de la app), en sentido de marcha.
+- Herencia: el job baja `rejilla-mallorca.tsv.gz` y `rejilla-estado.json` de la ultima release (URL publica). Una celda nueva
+  cuya geometria coincide con una anterior de la misma carretera y sentido (>= 90 % de la longitud de cada una a <= 20 m de la
+  otra) conserva su id; el resto recibe un indice mayor que todos los usados jamas. `rejilla-estado.json` guarda por
+  `<ref>.<c|d>` el indice maximo y los retirados (CI no puede hacer commit, por eso viaja como asset de la release; si no lo
+  trae, se usa `datos/rejilla-estado.json` si existe).
+- El archivo es determinista (gzip sin fecha ni nombre): la misma entrada da los mismos bytes.
+- Local: `python -I scripts/rejilla.py --vias vias-mallorca.tsv.gz --pk pk-mallorca.tsv --pbf mallorca.osm.pbf --salida rejilla.tsv.gz
+  --estado-salida estado.json [--solo ma-10,ma-15] [--bbox 2.30,39.26,3.50,39.97]` (con el PBF de todo Baleares, `--bbox` deja solo Mallorca).
+- Atribucion: © OpenStreetMap contributors (ODbL-1.0).
+
 ### Placas de carretera
 
 `estilo.mjs` sustituye la capa `roads_shields` de Protomaps (solo pinta rutas con `network`) por tres capas de símbolo con la
@@ -233,6 +265,7 @@ fijadas por SHA y las actualiza Dependabot cada mes.
 - `scripts/vias.py`: extrae las vías del PBF a TSV comprimido.
 - `scripts/radares.py`: radares fijos, de tramo y zonas móviles (DGT + OSM) a `radares-mallorca.tsv`; `datos/cinemometros-mallorca.tsv` es el extracto curado del informe de la DGT y `scripts/fixtures/` un recorte real del XML para las pruebas.
 - `scripts/pk.py`: hitos kilometricos de OSM a `pk-mallorca.tsv`.
+- `scripts/rejilla.py`: rejilla de tramos compartidos (`rejilla-mallorca.tsv.gz` y `rejilla-estado.json`) a partir de las vias, los hitos y los `place` del PBF.
 - `scripts/vias_notas.py`: etiquetas de OSM y perfil de altura de las vías (`vias-notas-mallorca.tsv.gz`).
 - `scripts/busqueda.py`: genera el índice de búsqueda SQLite (`busqueda-mallorca.sqlite`: `lugares` + `palabras`).
 - `scripts/relieve.sh`: MDT05 por WCS -> `relieve-mallorca.pmtiles` y `curvas-mallorca.pmtiles` (GDAL, tippecanoe).
