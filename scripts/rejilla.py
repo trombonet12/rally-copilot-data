@@ -4,6 +4,7 @@ Uso:
   python -I scripts/rejilla.py --vias vias-mallorca.tsv.gz --pk pk-mallorca.tsv --pbf mallorca.osm.pbf \
       --salida rejilla-mallorca.tsv.gz [--previa rejilla-previa.tsv.gz] [--estado estado-previo.json] \
       [--estado-salida rejilla-estado.json] [--bbox oeste,sur,este,norte] [--solo ma-10,ma-15]
+  python -I scripts/rejilla.py --vias vias-es-ib.tsv.gz --pk pk-es-ib.tsv --pbf es-ib.osm.pbf --salida rejilla-es-ib.tsv.gz       --region es-ib [--limites limites-provincias.osm.pbf] [--previa ...] [--estado ...] [--estado-salida ...]
 
 Entradas: las vías (vias.py), los hitos kilométricos (pk.py) y los lugares `place=*` del PBF (pyosmium; el import va
 dentro de `leer_lugares`: las pruebas se ejecutan sin él). `--solo` genera solo esas carreteras (muestras y depuración).
@@ -11,7 +12,7 @@ dentro de `leer_lugares`: las pruebas se ejecutan sin él). `--solo` genera solo
 Formato `rejilla-mallorca.tsv.gz` (v1), UTF-8, línea 1 `#rejilla-mallorca v1`, después una celda por línea, campos
 separados por tabulador:
   id  ref  sentido  nombre  pkDesde  pkHasta  longitudM  huella  traza
-- id: `es.07.<ref normalizada>.<c|d>.<nnn>`; ref normalizada = minúsculas, sin espacios, `Ma-10` -> `ma-10`, `Ma 1C` ->
+- id: `es.<provincia INE>.<ref normalizada>.<c|d>.<nnn>` (`es.07.` en Mallorca); ref normalizada = minúsculas, sin espacios, `Ma-10` -> `ma-10`, `Ma 1C` ->
   `ma-1c`, `PMV-820.2` -> `pmv-820-2` (las que no son letras-número no entran). nnn = índice de 3 dígitos, en sentido de marcha.
 - ref: la carretera tal como la escribe OSM («Ma-10»). sentido: `C` (punto kilométrico creciente) o `D` (decreciente).
 - nombre: «Ma-10 · Deià → Sóller» (núcleo o cruce más cercano a cada extremo, en sentido de marcha).
@@ -28,6 +29,14 @@ carretera con ref entra en ella) y donde pasa a menos de 250 m (400 m si es `tow
 se funden las celdas de < 1 km con la vecina más corta; después, las de > 8 km se parten en partes iguales. Una cadena
 suelta de < 300 m se descarta. C y D comparten corte en las vías de doble sentido; una calzada separada (`oneway`) solo
 tiene el sentido en que se circula.
+
+Regiones (`--region es-xx`, catálogo datos/regiones-es.json): la provincia INE de cada punto sale de las relaciones
+`boundary=administrative` + `admin_level=6` del PBF (`--limites`, por defecto `--pbf`; se casan por `ISO3166-2` o `ref:ine` con las
+provincias de la región). Una carretera que cruza provincias se corta en el límite (corte duro: no se funde con la vecina);
+lo que cae fuera de las provincias de la región (tramos al otro lado de la frontera de la comunidad) no genera celdas. El
+índice del id lleva la provincia: la clave del estado pasa a `<provincia>.<ref>.<c|d>` (versión 2; las de la versión 1,
+`<ref>.<c|d>`, se leen como de la provincia por defecto). La latitud de referencia de las distancias sale del catálogo.
+El encabezado del archivo sigue siendo `#rejilla-mallorca v1` (es lo que lee la app).
 
 Herencia: con `--previa` (la rejilla de la release anterior), una celda nueva cuya geometría coincide con una anterior de
 la misma carretera y sentido (≥ 90 % de la longitud de cada una a ≤ 20 m de la otra) conserva su id; el resto recibe un
@@ -48,12 +57,15 @@ from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I no añade la carpeta del script (import de regiones)
+
 CABECERA = "#rejilla-mallorca v1"
-REGION = "es.07"
+PROVINCIA_DEFECTO = "07"  # Illes Balears
+LATITUD_DEFECTO = 39.6
 BBOX = (2.30, 39.26, 3.50, 39.97)  # oeste, sur, este, norte
 RADIO = 6371000.0
 KY = math.radians(1.0) * RADIO / 1e6  # metros por unidad de lat_e6
-KX = KY * math.cos(math.radians(39.6))  # metros por unidad de lon_e6 (una sola latitud para toda la isla)
+KX = KY * math.cos(math.radians(LATITUD_DEFECTO))  # metros por unidad de lon_e6 (una sola latitud para toda la region)
 
 CELDA_MIN_M = 1000.0
 CELDA_MAX_M = 8000.0
@@ -68,10 +80,20 @@ HERENCIA_MIN = 0.9
 CRUCE_DEDUP_M = 60.0
 HITO_MAX_M = 40.0
 PK_EXTRAPOLAR_M = 40000.0
-MIN_CELDAS = 200  # una rejilla de Mallorca con menos celdas es un fallo del origen
-ESTADO_VERSION = 1
+MIN_CELDAS = 200  # una rejilla de Mallorca con menos celdas es un fallo del origen (cada region fija el suyo)
+ESTADO_VERSION = 2
+PASO_PROVINCIA_M = 100.0  # separacion de las muestras para detectar el cambio de provincia
+BISECCION_M = 5.0
 
 ROTONDA = ("roundabout", "circular")
+
+
+def fijar_latitud(grados: float) -> None:
+    """Latitud de referencia (una por región) de la escala este-oeste: metros por unidad de lon_e6."""
+    global KX
+    KX = KY * math.cos(math.radians(grados))
+
+
 _REF = re.compile(r"^([a-z]+)-?(\d+[a-z]{0,2})(?:[-.](\d+))?$")
 
 
@@ -260,6 +282,33 @@ class Lugar:
     tipo: str
     lat: int
     lon: int
+
+
+class IndiceLugares:
+    """Los lugares en una cuadrícula de 0,1° para no recorrerlos todos por cada cadena (una región tiene decenas de miles)."""
+
+    LADO = 100_000  # millonésimas de grado
+
+    def __init__(self, lugares: list[Lugar]):
+        self.lugares = lugares
+        self.celdas: dict = defaultdict(list)
+        for i, lg in enumerate(lugares):
+            self.celdas[(lg.lat // self.LADO, lg.lon // self.LADO)].append(i)
+
+    def en_caja(self, lat0, lon0, lat1, lon1) -> list[Lugar]:
+        """Lugares de las celdas que tocan la caja, en su orden original (resultado determinista)."""
+        indices: list[int] = []
+        for cy in range(int(lat0 // self.LADO), int(lat1 // self.LADO) + 1):
+            for cx in range(int(lon0 // self.LADO), int(lon1 // self.LADO) + 1):
+                indices.extend(self.celdas.get((cy, cx), ()))
+        return [self.lugares[i] for i in sorted(indices)]
+
+
+def lugares_en_caja(lugares, lat0, lon0, lat1, lon1) -> list[Lugar]:
+    """Candidatos de una caja (lat/lon en millonésimas): usa el índice si lo hay y, si no (pruebas), recorre la lista."""
+    if isinstance(lugares, IndiceLugares):
+        return lugares.en_caja(lat0, lon0, lat1, lon1)
+    return lugares
 
 
 def en_bbox(p, bbox) -> bool:
@@ -727,6 +776,7 @@ class Celda:
     huella: str
     orden: tuple
     id: str = ""
+    provincia: str = PROVINCIA_DEFECTO
 
 
 def cortes_de_cadena(
@@ -753,7 +803,9 @@ def cortes_de_cadena(
         cruces.append((p, otras[0]))
     lat0, lat1 = min(q[0] for q in pts), max(q[0] for q in pts)
     lon0, lon1 = min(q[1] for q in pts), max(q[1] for q in pts)
-    for lg in lugares:
+    margen_max = max(RADIO_NUCLEO_M.values())
+    for lg in lugares_en_caja(lugares, lat0 - margen_max / KY, lon0 - margen_max / KX,
+                              lat1 + margen_max / KY, lon1 + margen_max / KX):
         radio = RADIO_NUCLEO_M.get(lg.tipo)
         if radio is None:
             continue
@@ -766,22 +818,33 @@ def cortes_de_cadena(
     return cortes, cruces
 
 
-def cortar_en_celdas(largo: float, cortes: list[float]) -> list[tuple[float, float]]:
-    """Intervalos (s0, s1) tras fundir los de < 1 km con la vecina más corta y partir en iguales los de > 8 km."""
-    bordes = sorted({0.0, largo, *[round(s, 1) for s in cortes if 0.0 < s < largo]})
+def cortar_en_celdas(largo: float, cortes: list[float], duros: list[float] | None = None) -> list[tuple[float, float]]:
+    """Intervalos (s0, s1) tras fundir los de < 1 km con la vecina más corta y partir en iguales los de > 8 km.
+
+    `duros`: cortes que nunca se funden (límite de provincia); una celda corta entre dos duros se queda como está."""
+    bordes = sorted({0.0, largo, *[round(s, 1) for s in [*cortes, *(duros or [])] if 0.0 < s < largo]})
+    fijos = {round(s, 1) for s in (duros or []) if 0.0 < s < largo}
     celdas = [(a, b) for a, b in zip(bordes, bordes[1:]) if b - a > 0]
     while len(celdas) > 1:
-        i = min(range(len(celdas)), key=lambda k: (celdas[k][1] - celdas[k][0], k))
-        if celdas[i][1] - celdas[i][0] >= CELDA_MIN_M:
+        def largo_de(k):
+            return celdas[k][1] - celdas[k][0]
+
+        def con_antes(k):
+            return k > 0 and celdas[k][0] not in fijos
+
+        def con_despues(k):
+            return k < len(celdas) - 1 and celdas[k][1] not in fijos
+
+        cortas = [k for k in range(len(celdas)) if largo_de(k) < CELDA_MIN_M and (con_antes(k) or con_despues(k))]
+        if not cortas:
             break
-        if i == 0:
-            j = 1
-        elif i == len(celdas) - 1:
+        i = min(cortas, key=lambda k: (largo_de(k), k))
+        if not con_antes(i):
+            j = i + 1
+        elif not con_despues(i):
             j = i - 1
         else:
-            largo_prev = celdas[i - 1][1] - celdas[i - 1][0]
-            largo_sig = celdas[i + 1][1] - celdas[i + 1][0]
-            j = i - 1 if largo_prev <= largo_sig else i + 1
+            j = i - 1 if largo_de(i - 1) <= largo_de(i + 1) else i + 1
         a, b = sorted((i, j))
         celdas[a:b + 1] = [(celdas[a][0], celdas[b][1])]
     res: list[tuple[float, float]] = []
@@ -792,9 +855,10 @@ def cortar_en_celdas(largo: float, cortes: list[float]) -> list[tuple[float, flo
     return res
 
 
-def _nombre_lugar(lg_lista: list[Lugar], p) -> tuple[float, str] | None:
+def _nombre_lugar(lg_lista, p) -> tuple[float, str] | None:
     mejor = None
-    for lg in lg_lista:
+    for lg in lugares_en_caja(lg_lista, p[0] - NOMBRE_MAX_M / KY, p[1] - NOMBRE_MAX_M / KX,
+                              p[0] + NOMBRE_MAX_M / KY, p[1] + NOMBRE_MAX_M / KX):
         if abs(lg.lat - p[0]) * KY > NOMBRE_MAX_M or abs(lg.lon - p[1]) * KX > NOMBRE_MAX_M:
             continue
         d = dist_m(p, (lg.lat, lg.lon))
@@ -915,7 +979,128 @@ def caminos_de(insts: list[Instancia]) -> list[Camino]:
     return res
 
 
-def celdas_de_ref(red: Red, ref: str, display: dict[str, str], hitos: list, lugares: list[Lugar]) -> list[Celda]:
+# --- Provincias -----------------------------------------------------------------------------------------------------
+
+
+class Provincias:
+    """Provincia INE de un punto, con los polígonos `admin_level=6` de las provincias de la región (ver `leer_provincias`).
+
+    `region` (catálogo) sirve de apoyo: un punto fuera de todos los polígonos pero dentro del contorno de una región de una
+    sola provincia es de esa provincia (por si la relación no se pudo ensamblar); fuera del contorno no es de ninguna (None).
+    """
+
+    def __init__(self, poligonos: dict, region: dict | None = None, permitidas: list[str] | None = None):
+        self.poligonos = {c: p for c, p in poligonos.items() if permitidas is None or c in permitidas}
+        self.region = region
+        faltan = [c for c in permitidas or [] if c not in self.poligonos]
+        # El «resto» de la región (dentro del contorno pero fuera de los polígonos conocidos) es de la única provincia que
+        # no tiene polígono o, si la región es de una sola provincia, de esa.
+        self.unica = faltan[0] if len(faltan) == 1 else (permitidas[0] if permitidas and len(permitidas) == 1 else None)
+
+    def de(self, p) -> str | None:
+        lat, lon = p[0] / 1e6, p[1] / 1e6
+        for codigo, poligono in self.poligonos.items():
+            if poligono.contiene(lat, lon):
+                return codigo
+        if self.unica and self.region is not None:
+            import regiones  # noqa: PLC0415
+
+            if regiones.contiene(self.region, lat, lon, 300.0):
+                return self.unica
+        return None
+
+
+def leer_provincias(pbf: str, permitidas: list[str]) -> dict:
+    """{código INE: Poligono} de las provincias `permitidas`, de las relaciones admin_level=6 del PBF (pyosmium).
+
+    La provincia se reconoce por `ISO3166-2` (ES-PM) o, si falta, por `ref:ine` de dos dígitos. Los anillos se simplifican a
+    ~30 m: el límite de provincia no necesita más y el punto en polígono es mucho más rápido."""
+    import osmium  # noqa: PLC0415  (import diferido: las pruebas no lo necesitan)
+    import regiones  # noqa: PLC0415
+
+    partes: dict[str, list] = defaultdict(list)
+
+    def reducir(anillo):
+        puntos = [(n.lat, n.lon) for n in anillo]
+        if len(puntos) > 1 and puntos[0] == puntos[-1]:
+            puntos.pop()
+        return regiones.simplificar(puntos + [puntos[0]], 0.0003)[:-1]
+
+    class Limites(osmium.SimpleHandler):
+        def area(self, a):
+            etiquetas = a.tags
+            if etiquetas.get("boundary") != "administrative" or etiquetas.get("admin_level") != "6":
+                return
+            codigo = regiones.PROVINCIAS_ISO.get((etiquetas.get("ISO3166-2") or "").strip())
+            if codigo is None:
+                ine = (etiquetas.get("ref:ine") or "").strip()
+                codigo = ine if len(ine) == 2 and ine.isdigit() else None
+            if codigo not in permitidas:
+                return
+            for exterior in a.outer_rings():
+                partes[codigo].append((reducir(exterior), [reducir(h) for h in a.inner_rings(exterior)]))
+
+    Limites().apply_file(pbf, locations=True)
+    return {c: regiones.Poligono(p) for c, p in partes.items()}
+
+
+def tramos_provincia(pts, ac, ubicar, paso: float = PASO_PROVINCIA_M) -> list[tuple[float, float, str | None]]:
+    """Reparte la polilínea en tramos (s0, s1, provincia) con `ubicar(punto) -> provincia | None`.
+
+    Se muestrea cada `paso` m; los tramos de < CADENA_MIN_M se funden con el vecino más largo (una carretera que corre
+    pegada al límite no se rompe en trocitos) y el corte se afina por bisección hasta BISECCION_M."""
+    total = ac[-1]
+    n = max(1, math.ceil(total / paso))
+    posiciones = [total * k / n for k in range(n + 1)]
+    provs = [ubicar(punto_en(pts, ac, s)) for s in posiciones]
+    corridas = []  # [prov, primera muestra, ultima muestra]
+    for k, pr in enumerate(provs):
+        if corridas and corridas[-1][0] == pr:
+            corridas[-1][2] = k
+        else:
+            corridas.append([pr, k, k])
+
+    def largo_corrida(c):
+        return (c[2] - c[1] + 1) * (total / n)
+
+    while len(corridas) > 1:
+        cortas = [i for i, c in enumerate(corridas) if largo_corrida(c) < CADENA_MIN_M]
+        if not cortas:
+            break
+        i = min(cortas, key=lambda k: (largo_corrida(corridas[k]), k))
+        if i == 0:
+            j = 1
+        elif i == len(corridas) - 1:
+            j = i - 1
+        else:
+            j = i - 1 if largo_corrida(corridas[i - 1]) >= largo_corrida(corridas[i + 1]) else i + 1
+        a, b = sorted((i, j))
+        ganadora = corridas[j][0]
+        corridas[a:b + 1] = [[ganadora, corridas[a][1], corridas[b][2]]]
+        fundidas = [corridas[0]]
+        for c in corridas[1:]:
+            if c[0] == fundidas[-1][0]:
+                fundidas[-1][2] = c[2]
+            else:
+                fundidas.append(c)
+        corridas = fundidas
+    bordes = [0.0]
+    for anterior, siguiente in zip(corridas, corridas[1:]):
+        lo, hi = posiciones[anterior[2]], posiciones[siguiente[1]]
+        previa = anterior[0]
+        while hi - lo > BISECCION_M:
+            medio = (lo + hi) / 2
+            if ubicar(punto_en(pts, ac, medio)) == previa:
+                lo = medio
+            else:
+                hi = medio
+        bordes.append(round((lo + hi) / 2, 1))
+    bordes.append(total)
+    return [(a, b, c[0]) for (a, b), c in zip(zip(bordes, bordes[1:]), corridas)]
+
+
+def celdas_de_ref(red: Red, ref: str, display: dict[str, str], hitos: list, lugares,
+                  ubicar=None, provincia: str = PROVINCIA_DEFECTO) -> list[Celda]:
     cadenas = cadenas_de_ref(red, ref)
     if not cadenas:
         return []
@@ -943,7 +1128,12 @@ def celdas_de_ref(red: Red, ref: str, display: dict[str, str], hitos: list, luga
             continue
         cortes, cruces = cortes_de_cadena(red, ref, cam.pts, ac, lugares)
         f = pkfun.get(cam.comp)
-        for s0, s1 in cortar_en_celdas(ac[-1], cortes):
+        tramos = [(0.0, ac[-1], provincia)] if ubicar is None else tramos_provincia(cam.pts, ac, ubicar)
+        for s0, s1 in cortar_en_celdas(ac[-1], cortes, [t[0] for t in tramos[1:]]):
+            medio = (s0 + s1) / 2
+            prov_celda = next(pr for a, b, pr in tramos if a <= medio <= b)
+            if prov_celda is None:  # fuera de las provincias de la región (al otro lado de su frontera)
+                continue
             pts = recortar(cam.pts, ac, s0, s1)
             if len(pts) < 2:
                 continue
@@ -958,18 +1148,20 @@ def celdas_de_ref(red: Red, ref: str, display: dict[str, str], hitos: list, luga
                 ref=ref, ref_osm=ref_osm, sentido=cam.sentido, nombre=nombre,
                 pk_desde=None if pk_a is None else round(pk_a, 1), pk_hasta=None if pk_b is None else round(pk_b, 1),
                 longitud_m=round(largo_m(pts)), puntos=simple, huella=huella(simple),
-                orden=(rango[cam.comp], pa if cam.sentido == "c" else -pa)))
+                orden=(rango[cam.comp], pa if cam.sentido == "c" else -pa), provincia=prov_celda))
     return celdas
 
 
-def generar(vias: list[Via], display: dict[str, str], hitos: dict, lugares: list[Lugar],
-            solo: set[str] | None = None) -> list[Celda]:
+def generar(vias: list[Via], display: dict[str, str], hitos: dict, lugares,
+            solo: set[str] | None = None, ubicar=None, provincia: str = PROVINCIA_DEFECTO) -> list[Celda]:
+    if not isinstance(lugares, IndiceLugares):
+        lugares = IndiceLugares(lugares)
     red = Red(vias)
     celdas: list[Celda] = []
     for ref in sorted(red.por_ref, key=clave_ref):
         if solo is not None and ref not in solo:
             continue
-        celdas.extend(celdas_de_ref(red, ref, display, hitos.get(ref, []), lugares))
+        celdas.extend(celdas_de_ref(red, ref, display, hitos.get(ref, []), lugares, ubicar, provincia))
     return celdas
 
 
@@ -1031,6 +1223,7 @@ class CeldaPrevia:
     sentido: str
     indice: int
     puntos: list
+    provincia: str = PROVINCIA_DEFECTO
 
 
 def leer_rejilla(ruta: str) -> list[CeldaPrevia]:
@@ -1043,9 +1236,9 @@ def leer_rejilla(ruta: str) -> list[CeldaPrevia]:
             c = linea.rstrip("\n").split("\t")
             if len(c) < 9:
                 continue
-            partes = c[0].split(".")
+            partes = c[0].split(".")  # es.<provincia>.<ref>.<c|d>.<nnn>
             previas.append(CeldaPrevia(c[0], ".".join(partes[2:-2]), partes[-2], int(partes[-1]),
-                                       decodificar_polyline(c[8])))
+                                       decodificar_polyline(c[8]), partes[1]))
     return previas
 
 
@@ -1053,13 +1246,16 @@ def estado_vacio() -> dict:
     return {"version": ESTADO_VERSION, "claves": {}}
 
 
-def leer_estado(ruta: str | None) -> dict:
+def leer_estado(ruta: str | None, provincia: str = PROVINCIA_DEFECTO) -> dict:
+    """Estado previo. La versión 1 (claves `<ref>.<c|d>`, solo Mallorca) se migra: sus claves son de `provincia`."""
     if not ruta or not os.path.isfile(ruta):
         return estado_vacio()
     with open(ruta, encoding="utf-8") as f:
         e = json.load(f)
-    if e.get("version") != ESTADO_VERSION or not isinstance(e.get("claves"), dict):
+    if e.get("version") not in (1, ESTADO_VERSION) or not isinstance(e.get("claves"), dict):
         raise ValueError(f"Estado de la rejilla no válido: {ruta}")
+    if e["version"] == 1:
+        e = {"version": ESTADO_VERSION, "claves": {f"{provincia}.{k}": v for k, v in e["claves"].items()}}
     return e
 
 
@@ -1073,16 +1269,16 @@ def asignar_ids(celdas: list[Celda], previas: list[CeldaPrevia] | None, estado: 
     """Pone `id` a cada celda (heredado de la previa por geometría o índice nuevo) y devuelve el estado actualizado."""
     estado = json.loads(json.dumps(estado))  # copia
     claves = estado["claves"]
-    por_clave: dict[tuple[str, str], list[Celda]] = defaultdict(list)
+    por_clave: dict[tuple[str, str, str], list[Celda]] = defaultdict(list)
     for c in celdas:
-        por_clave[(c.ref, c.sentido)].append(c)
-    previas_por: dict[tuple[str, str], list[CeldaPrevia]] = defaultdict(list)
+        por_clave[(c.provincia, c.ref, c.sentido)].append(c)
+    previas_por: dict[tuple[str, str, str], list[CeldaPrevia]] = defaultdict(list)
     for p in previas or []:
-        previas_por[(p.ref, p.sentido)].append(p)
-    for clave in sorted(set(por_clave) | set(previas_por), key=lambda k: (clave_ref(k[0]), k[1])):
+        previas_por[(p.provincia, p.ref, p.sentido)].append(p)
+    for clave in sorted(set(por_clave) | set(previas_por), key=lambda k: (k[0], clave_ref(k[1]), k[2])):
         nuevas = sorted(por_clave.get(clave, []), key=lambda c: c.orden)
         viejas = previas_por.get(clave, [])
-        k = f"{clave[0]}.{clave[1]}"
+        k = f"{clave[0]}.{clave[1]}.{clave[2]}"
         info = claves.setdefault(k, {"max": -1, "retirados": []})
         info["max"] = max([info["max"]] + [p.indice for p in viejas])
         retirados = set(info["retirados"])
@@ -1116,7 +1312,7 @@ def asignar_ids(celdas: list[Celda], previas: list[CeldaPrevia] | None, estado: 
             else:
                 info["max"] += 1
                 indice = info["max"]
-            n.id = f"{REGION}.{clave[0]}.{clave[1]}.{indice:03d}"
+            n.id = f"es.{clave[0]}.{clave[1]}.{clave[2]}.{indice:03d}"
         info["retirados"] = sorted(retirados)
         if not nuevas and not viejas and not retirados:
             del claves[k]
@@ -1166,26 +1362,50 @@ def main() -> int:
     p.add_argument("--estado-salida", help="dónde escribir el estado nuevo")
     p.add_argument("--bbox", help="oeste,sur,este,norte: descarta lo de fuera (para un PBF sin recortar)")
     p.add_argument("--solo", help="refs normalizadas separadas por coma (muestras)")
+    p.add_argument("--region", help="id de región (es-ib...): provincias INE, latitud y mínimo del catálogo de regiones")
+    p.add_argument("--catalogo", default=None, help="catálogo de regiones (por defecto datos/regiones-es.json)")
+    p.add_argument("--limites", help="PBF con las relaciones admin_level=6 (por defecto, --pbf); solo con --region")
     a = p.parse_args()
     bbox = tuple(float(x) for x in a.bbox.split(",")) if a.bbox else None
     solo = {x.strip() for x in a.solo.split(",") if x.strip()} if a.solo else None
+
+    provincia, minimo, ubicar = PROVINCIA_DEFECTO, MIN_CELDAS, None
+    if a.region:
+        import regiones  # noqa: PLC0415
+
+        region = regiones.region_de(regiones.cargar_catalogo(a.catalogo or regiones.CATALOGO_DEFECTO), a.region)
+        fijar_latitud(region.get("latitud", LATITUD_DEFECTO))
+        permitidas = region["provincias"]
+        provincia = permitidas[0]
+        minimo = regiones.minimos_de(region)["celdas"]
+        poligonos = leer_provincias(a.limites or a.pbf, permitidas)
+        faltan = [c for c in permitidas if c not in poligonos]
+        print(f"provincias de {a.region}: {', '.join(sorted(poligonos)) or 'ninguna'}"
+              + (f"; sin polígono: {', '.join(faltan)}" if faltan else ""))
+        if len(faltan) > 1:
+            print(f"::error::rejilla: no se pudo construir el polígono de {len(faltan)} provincias ({', '.join(faltan)}); "
+                  "revisa --limites (relaciones admin_level=6 con ISO3166-2)", file=sys.stderr)
+            return 1
+        ubicar = Provincias(poligonos, region, permitidas).de
 
     vias, display = leer_vias(a.vias, bbox)
     hitos = leer_pk(a.pk, bbox)
     lugares = leer_lugares(a.pbf)
     if bbox:
         lugares = [lg for lg in lugares if en_bbox((lg.lat, lg.lon), bbox)]
-    celdas = generar(vias, display, hitos, lugares, solo)
+    celdas = generar(vias, display, hitos, lugares, solo, ubicar, provincia)
     previas = None
     if a.previa and os.path.isfile(a.previa):
         previas = leer_rejilla(a.previa)
         if solo is not None:
             previas = [x for x in previas if x.ref in solo]
         print(f"rejilla previa: {len(previas)} celdas")
-    estado = asignar_ids(celdas, previas, leer_estado(a.estado))
-    errores = validar(celdas, minimo=1 if solo else MIN_CELDAS)
+    estado = asignar_ids(celdas, previas, leer_estado(a.estado, provincia))
+    errores = validar(celdas, minimo=1 if solo else minimo)
     refs = {c.ref for c in celdas}
-    print(f"rejilla: {len(celdas)} celdas en {len(refs)} carreteras ({len(lugares)} lugares)")
+    por_provincia = Counter(c.provincia for c in celdas)
+    print(f"rejilla: {len(celdas)} celdas en {len(refs)} carreteras ({len(lugares)} lugares); "
+          f"por provincia: {dict(sorted(por_provincia.items()))}")
     if errores:
         for e in errores[:10]:
             print(f"::error::rejilla: {e}", file=sys.stderr)

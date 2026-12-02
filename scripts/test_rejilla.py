@@ -297,23 +297,23 @@ class IdsYHerenciaTest(unittest.TestCase):
     def test_una_celda_partida_en_dos_recibe_ids_nuevos_y_el_indice_retirado_no_se_reutiliza(self):
         v1 = generar(self._red(cruces=(4000,)))
         estado = R.asignar_ids(v1, None, R.estado_vacio())
-        self.assertEqual(estado["claves"]["ma-1.c"]["max"], 1)
+        self.assertEqual(estado["claves"]["07.ma-1.c"]["max"], 1)
         # el cruce nuevo a 7000 parte la celda B (4000-10000)
         v2, previas, estado2 = self._con_previa(v1, self._red(cruces=(4000, 7000)), estado)
         c = de(v2, "ma-1", "c")
         self.assertEqual([x.id for x in c], ["es.07.ma-1.c.000", "es.07.ma-1.c.002", "es.07.ma-1.c.003"])
-        self.assertEqual(estado2["claves"]["ma-1.c"], {"max": 3, "retirados": [1]})
+        self.assertEqual(estado2["claves"]["07.ma-1.c"], {"max": 3, "retirados": [1]})
         # tercera generación: la heredada sigue y el índice nuevo es 4, no el 1 retirado
         v3, _, estado3 = self._con_previa(v2, self._red(cruces=(4000, 7000, 8500)), estado2)
         ids = [x.id for x in de(v3, "ma-1", "c")]
         self.assertNotIn("es.07.ma-1.c.001", ids)
         self.assertIn("es.07.ma-1.c.000", ids)
-        self.assertEqual(estado3["claves"]["ma-1.c"]["max"], max(int(i[-3:]) for i in ids))
-        self.assertIn(1, estado3["claves"]["ma-1.c"]["retirados"])
+        self.assertEqual(estado3["claves"]["07.ma-1.c"]["max"], max(int(i[-3:]) for i in ids))
+        self.assertIn(1, estado3["claves"]["07.ma-1.c"]["retirados"])
 
     def test_el_estado_impide_reutilizar_un_indice_aunque_falte_la_rejilla_previa(self):
         celdas = R.generar(self._red(), {}, {}, [])
-        estado = {"version": R.ESTADO_VERSION, "claves": {"ma-1.c": {"max": 7, "retirados": [3]}}}
+        estado = {"version": R.ESTADO_VERSION, "claves": {"07.ma-1.c": {"max": 7, "retirados": [3]}}}
         R.asignar_ids(celdas, None, estado)
         self.assertEqual([c.id for c in de(celdas, "ma-1", "c")], ["es.07.ma-1.c.008", "es.07.ma-1.c.009"])
 
@@ -334,6 +334,138 @@ class IdsYHerenciaTest(unittest.TestCase):
         b = generar(vias)
         self.assertEqual([(c.id, c.huella) for c in sorted(a, key=lambda c: c.id)],
                          [(c.id, c.huella) for c in sorted(b, key=lambda c: c.id)])
+
+
+class _Region:
+    """Dos provincias sintéticas: «07» al oeste de x = 5000 m y «08» al este; fuera de ±50 km no hay región."""
+
+    @staticmethod
+    def ubicar(p):
+        x = (p[1] - LON0) * R.KX
+        y = (p[0] - LAT0) * R.KY
+        if abs(y) > 50_000 or x < -50_000 or x > 50_000:
+            return None
+        return "07" if x < 5000 else "08"
+
+
+class ProvinciasTest(unittest.TestCase):
+    def _celdas(self, vias):
+        celdas = R.generar(vias, {}, {}, [], ubicar=_Region.ubicar)
+        R.asignar_ids(celdas, None, R.estado_vacio())
+        return celdas
+
+    def test_una_carretera_que_cruza_la_provincia_se_corta_en_el_limite_y_cada_trozo_lleva_la_suya(self):
+        celdas = self._celdas([via(1, "a-92", recta(0, 0, 10000, 0))])
+        c = de(celdas, "a-92", "c")
+        self.assertEqual([x.id for x in c], ["es.07.a-92.c.000", "es.08.a-92.c.000"])
+        self.assertAlmostEqual(c[0].longitud_m, 5000, delta=6)  # el límite se afina por bisección a ~5 m
+        self.assertAlmostEqual(c[1].longitud_m, 5000, delta=6)
+        self.assertEqual(sorted(x.id for x in de(celdas, "a-92", "d")), ["es.07.a-92.d.000", "es.08.a-92.d.000"])
+
+    def test_el_corte_de_provincia_es_duro_aunque_deje_una_celda_de_menos_de_1_km(self):
+        celdas = self._celdas([via(1, "a-92", recta(0, 0, 5600, 0))])
+        c = sorted(de(celdas, "a-92", "c"), key=lambda x: x.id)
+        self.assertEqual([x.id for x in c], ["es.07.a-92.c.000", "es.08.a-92.c.000"])
+        self.assertAlmostEqual(c[1].longitud_m, 600, delta=6)
+
+    def test_la_misma_ref_en_dos_provincias_tiene_indices_independientes(self):
+        celdas = self._celdas([via(1, "a-92", recta(0, 0, 4000, 0)), via(2, "a-92", recta(6000, 0, 10000, 0))])
+        self.assertEqual(sorted(x.id for x in de(celdas, "a-92", "c")), ["es.07.a-92.c.000", "es.08.a-92.c.000"])
+
+    def test_una_carretera_pegada_al_limite_no_se_rompe_en_trocitos(self):
+        # Recta de 0 a 9 km que serpentea ±80 m alrededor de x = 5000 durante 800 m: sin suavizar cambiaría de provincia
+        # cada 100 m; el tramo que se mete en la otra provincia (< 300 m seguidos) se funde con la vecina.
+        xs = list(range(0, 4800, 100)) + [5000 + (80 if k % 2 else -80) for k in range(8)] + list(range(5900, 9000, 100))
+        celdas = self._celdas([via(1, "a-92", [pt(x, 0) for x in xs])])
+        self.assertLessEqual(len(de(celdas, "a-92", "c")), 3)
+
+    def test_lo_que_cae_fuera_de_las_provincias_de_la_region_no_da_celdas(self):
+        # De x = -80 km a 4 km: lo que queda a más de 50 km al oeste no tiene provincia y se descarta.
+        celdas = self._celdas([via(1, "a-92", recta(-80_000, 0, 4000, 0, paso=500))])
+        self.assertTrue(all(c.provincia == "07" for c in celdas))
+        total = sum(c.longitud_m for c in de(celdas, "a-92", "c"))
+        self.assertAlmostEqual(total, 54_000, delta=1500)
+
+    def test_tramos_provincia_afina_el_limite_a_5_m(self):
+        pts = recta(0, 0, 10000, 0)
+        tramos = R.tramos_provincia(pts, R.acumuladas(pts), _Region.ubicar)
+        self.assertEqual([t[2] for t in tramos], ["07", "08"])
+        self.assertAlmostEqual(tramos[0][1], 5000, delta=6)
+        self.assertEqual(tramos[0][1], tramos[1][0])
+
+    def test_sin_ubicar_todo_es_de_la_provincia_por_defecto_y_no_hay_cortes(self):
+        celdas = generar([via(1, "ma-1", recta(0, 0, 10000, 0))])
+        self.assertTrue(all(c.provincia == "07" and c.id.startswith("es.07.") for c in celdas))
+
+    def test_cortar_en_celdas_no_funde_a_traves_de_un_corte_duro(self):
+        self.assertEqual(R.cortar_en_celdas(3000, [], [2500]), [(0.0, 2500.0), (2500.0, 3000.0)])
+        self.assertEqual(R.cortar_en_celdas(3000, [2500]), [(0.0, 3000.0)])
+
+    def test_la_herencia_lee_la_provincia_del_id(self):
+        v1 = self._celdas([via(1, "a-92", recta(0, 0, 10000, 0))])
+        estado = R.asignar_ids(v1, None, R.estado_vacio())
+        with tempfile.TemporaryDirectory() as d:
+            ruta = os.path.join(d, "previa.tsv.gz")
+            R.escribir(v1, ruta)
+            previas = R.leer_rejilla(ruta)
+        self.assertEqual(sorted((p.provincia, p.ref, p.sentido) for p in previas),
+                         [("07", "a-92", "c"), ("07", "a-92", "d"), ("08", "a-92", "c"), ("08", "a-92", "d")])
+        v2 = R.generar([via(1, "a-92", recta(0, 0, 10000, 0))], {}, {}, [], ubicar=_Region.ubicar)
+        estado2 = R.asignar_ids(v2, previas, estado)
+        self.assertEqual(sorted(c.id for c in v2), sorted(c.id for c in v1))
+        self.assertEqual(sorted(estado2["claves"]), ["07.a-92.c", "07.a-92.d", "08.a-92.c", "08.a-92.d"])
+
+    def test_el_estado_de_la_version_1_se_migra_a_la_provincia_por_defecto(self):
+        with tempfile.TemporaryDirectory() as d:
+            ruta = os.path.join(d, "estado.json")
+            with open(ruta, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "claves": {"ma-10.c": {"max": 12, "retirados": [3]}}}, f)
+            self.assertEqual(R.leer_estado(ruta), {"version": 2, "claves": {"07.ma-10.c": {"max": 12, "retirados": [3]}}})
+            self.assertEqual(R.leer_estado(ruta, "08")["claves"], {"08.ma-10.c": {"max": 12, "retirados": [3]}})
+
+    def test_los_ids_de_mallorca_no_cambian_con_un_estado_v1_migrado(self):
+        def red(cruces):
+            vias = [via(1, "ma-1", recta(0, 0, 10000, 0, extra=[(x, 0) for x in cruces]))]
+            return vias + [via(10 + i, f"ma-{20 + i}", recta(x, -500, x, 500)) for i, x in enumerate(cruces)]
+
+        v1 = generar(red((4000,)))
+        with tempfile.TemporaryDirectory() as d:
+            previa, ruta = os.path.join(d, "previa.tsv.gz"), os.path.join(d, "e.json")
+            R.escribir(v1, previa)
+            with open(ruta, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "claves": {"ma-1.c": {"max": 1, "retirados": []},
+                                                    "ma-1.d": {"max": 1, "retirados": []}}}, f)
+            previas = R.leer_rejilla(previa)
+            nuevas = R.generar(red((4000, 7000)), {}, {}, [])
+            R.asignar_ids(nuevas, previas, R.leer_estado(ruta))
+        self.assertEqual([x.id for x in de(nuevas, "ma-1", "c")],
+                         ["es.07.ma-1.c.000", "es.07.ma-1.c.002", "es.07.ma-1.c.003"])
+
+
+class IndiceLugaresTest(unittest.TestCase):
+    def test_el_indice_devuelve_los_mismos_candidatos_que_recorrer_la_lista_y_en_su_orden(self):
+        rnd = random.Random(3)
+        lugares = [R.Lugar(f"L{i}", "village", LAT0 + rnd.randint(-400_000, 400_000), LON0 + rnd.randint(-400_000, 400_000))
+                   for i in range(500)]
+        indice = R.IndiceLugares(lugares)
+        for _ in range(30):
+            lat0, lon0 = LAT0 + rnd.randint(-400_000, 400_000), LON0 + rnd.randint(-400_000, 400_000)
+            lat1, lon1 = lat0 + rnd.randint(0, 150_000), lon0 + rnd.randint(0, 150_000)
+            esperado = [lg for lg in lugares if lat0 <= lg.lat <= lat1 and lon0 <= lg.lon <= lon1]
+            candidatos = indice.en_caja(lat0, lon0, lat1, lon1)
+            self.assertTrue(all(lg in candidatos for lg in esperado))
+            self.assertEqual(candidatos, sorted(candidatos, key=lambda lg: lugares.index(lg)))
+
+    def test_generar_con_indice_o_con_lista_da_lo_mismo(self):
+        rnd = random.Random(5)
+        lugares = [R.Lugar(f"L{i}", rnd.choice(["village", "town", "city", "hamlet"]),
+                           LAT0 + rnd.randint(-200_000, 200_000), LON0 + rnd.randint(-200_000, 200_000)) for i in range(300)]
+        vias = [via(1, "ma-1", recta(-20000, 0, 20000, 0)), via(2, "ma-2", recta(0, -15000, 0, 15000))]
+        con_indice = R.generar(vias, {}, {}, R.IndiceLugares(lugares))
+        con_lista = R.generar(vias, {}, {}, lugares)
+        self.assertEqual([(c.nombre, c.longitud_m, c.huella) for c in con_indice],
+                         [(c.nombre, c.longitud_m, c.huella) for c in con_lista])
+        self.assertGreater(len(con_lista), 4)
 
 
 class ArchivoTest(unittest.TestCase):
@@ -399,7 +531,7 @@ class ArchivoTest(unittest.TestCase):
     def test_estado_ida_y_vuelta_y_version_incorrecta(self):
         with tempfile.TemporaryDirectory() as d:
             ruta = os.path.join(d, "estado.json")
-            estado = {"version": R.ESTADO_VERSION, "claves": {"ma-1.c": {"max": 4, "retirados": [1, 2]}}}
+            estado = {"version": R.ESTADO_VERSION, "claves": {"07.ma-1.c": {"max": 4, "retirados": [1, 2]}}}
             R.escribir_estado(estado, ruta)
             self.assertEqual(R.leer_estado(ruta), estado)
             self.assertEqual(R.leer_estado(os.path.join(d, "no-existe.json")), R.estado_vacio())
