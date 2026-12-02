@@ -125,7 +125,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(
             manifest.OPCIONALES,
             {"valhalla", "busqueda", "relieve", "curvas", "vias-notas", "radares", "pk", "rejilla", "satelite-z17",
-             "voz-sharvard", "voz-sharvard-tokens"})
+             "voz-sharvard", "voz-sharvard-tokens", "relays"})
         self.assertTrue({"busqueda", "relieve", "curvas"}.isdisjoint({a["id"] for a in sin["archivos"]}))
         por_id = {a["id"]: a for a in con["archivos"]}
         self.assertEqual(por_id["busqueda"]["atribucion"], "© OpenStreetMap contributors")

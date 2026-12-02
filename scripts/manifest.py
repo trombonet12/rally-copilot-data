@@ -47,6 +47,8 @@ ARCHIVOS = [
      "licencia": "ODbL-1.0"},
     {"id": "satelite-z17", "nombre": "pnoa-mallorca-z17.pmtiles", "atribucion": "PNOA CC-BY 4.0 scne.es",
      "licencia": "CC-BY-4.0"},
+    # Relays de Nostr de los grupos (datos/relays.json, copiado tal cual al publicar): la app lo lee de filesDir/mapa/relays.json.
+    {"id": "relays", "nombre": "relays.json", "atribucion": "Rally Copilot", "licencia": "GPL-3.0"},
     # Voz Sharvard (Piper es_ES int8): no va en el APK, la app la baja al elegirla (scripts/voz.py).
     {"id": "voz-sharvard", "nombre": "voz-sharvard.onnx",
      "atribucion": "Voz Sharvard: Harvard sentences, Univ. de Edimburgo (CC BY 3.0); Piper/sherpa-onnx",
@@ -57,7 +59,7 @@ ARCHIVOS = [
 ]
 # Archivos que se omiten del manifest si no estan en la carpeta (la app actual solo exige los demas).
 OPCIONALES = {"valhalla", "busqueda", "relieve", "curvas", "vias-notas", "radares", "pk", "rejilla",
-              "satelite-z17", "voz-sharvard", "voz-sharvard-tokens"}
+              "satelite-z17", "voz-sharvard", "voz-sharvard-tokens", "relays"}
 # Opcionales que van en manifest-extra.json y nunca en manifest.json (ver la docstring del modulo).
 SEPARADOS = {"satelite-z17"}
 NOMBRE_EXTRA = "manifest-extra.json"
