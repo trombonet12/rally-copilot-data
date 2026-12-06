@@ -519,6 +519,17 @@ class ElegirMunicipiosTest(unittest.TestCase):
         self.assertEqual([m.nombre for m in busqueda.elegir_municipios({}, ciudad)], ["Ceuta"])
         self.assertEqual(busqueda.elegir_municipios({}, {}), [])
 
+    def test_respaldo_con_el_contorno_del_catalogo_cuando_osmium_no_construye_el_area(self):
+        # Ceuta: el extracto de Geofabrik le quita 4 lados de la relacion (mar) y no hay area (run 47646912002).
+        import regiones
+
+        ceuta = busqueda.municipio_de_region(regiones.region_de(regiones.cargar_catalogo(), "es-ce"))
+        self.assertEqual(ceuta.nombre, "Ceuta")
+        self.assertTrue(ceuta.partes)
+        self.assertTrue(ceuta.contiene(-5.32, 35.89))
+        self.assertFalse(ceuta.contiene(-5.45, 35.89))
+        self.assertEqual(busqueda.municipio_de(-5.32, 35.89, [ceuta]), "Ceuta")
+
 
 class GeometriaBusquedaTest(unittest.TestCase):
     def test_punto_medio_por_longitud(self):

@@ -541,12 +541,29 @@ def elegir_municipios(por_nombre: dict, por_nombre_ciudad: dict) -> list:
     return sorted(elegidos.values(), key=lambda m: m.nombre)
 
 
-def generar(entrada: str, salida: str, limites_pbf: str | None = None, vacias=PALABRAS_VACIAS) -> int:
+def municipio_de_region(region: dict) -> Municipio:
+    """Municipio con el contorno de la region del catalogo (polylines `lat,lon` -> anillos `lon,lat`). Respaldo de Ceuta:
+    el extracto de Geofabrik la recorta por el mar y su relacion admin_level=4 queda sin 4 de sus lados (osmium no
+    construye el area), pero la ciudad autonoma es su propio municipio."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I no añade la carpeta del script
+    import regiones  # noqa: PLC0415
+
+    municipio = Municipio(region["nombre"])
+    for anillo in regiones.anillos_de_contorno(region.get("contorno", "")):
+        municipio.anadir_parte([(lon, lat) for lat, lon in anillo], [])
+    return municipio
+
+
+def generar(entrada: str, salida: str, limites_pbf: str | None = None, vacias=PALABRAS_VACIAS,
+            respaldo: Municipio | None = None) -> int:
     """Lee los PBF y escribe el SQLite. Devuelve 0 si todo va bien."""
     Limites, Lugares = _crear_handlers()
     limites = Limites()
     limites.apply_file(limites_pbf or entrada, locations=True)
     municipios = elegir_municipios(limites.por_nombre, limites.por_nombre_ciudad)
+    if not municipios and respaldo is not None and respaldo.partes:
+        print(f"::warning::Sin areas administrativas en el PBF: se usa el contorno del catalogo como municipio ({respaldo.nombre})")
+        municipios = [respaldo]
     print(f"municipios: {len(municipios)}")
     if not municipios:
         print("::error::No se ha podido construir ningun municipio (admin_level=8 o 4); revisa --limites", file=sys.stderr)
@@ -579,11 +596,20 @@ def main() -> int:
     p.add_argument("entrada", help="PBF de Mallorca")
     p.add_argument("salida", help="busqueda-mallorca.sqlite")
     p.add_argument("--limites", help="PBF con las relaciones admin_level=8 y sus miembros (por defecto, la entrada)")
+    p.add_argument("--region", help="id de region del catalogo: su contorno hace de municipio si el PBF no trae ninguna area")
+    p.add_argument("--catalogo", default=None, help="catalogo de regiones (por defecto datos/regiones-es.json)")
     p.add_argument("--vacias-regionales", action="store_true",
                    help="no indexa tampoco los articulos y preposiciones gallegos y vascos (solo con la app al dia)")
     args = p.parse_args()
     vacias = PALABRAS_VACIAS | PALABRAS_VACIAS_REGIONALES if args.vacias_regionales else PALABRAS_VACIAS
-    return generar(args.entrada, args.salida, args.limites, vacias)
+    respaldo = None
+    if args.region:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import regiones  # noqa: PLC0415
+
+        cat = regiones.cargar_catalogo(args.catalogo or regiones.CATALOGO_DEFECTO)
+        respaldo = municipio_de_region(regiones.region_de(cat, args.region))
+    return generar(args.entrada, args.salida, args.limites, vacias, respaldo)
 
 
 if __name__ == "__main__":
