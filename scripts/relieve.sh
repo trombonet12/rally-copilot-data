@@ -8,6 +8,9 @@
 #   Canarias va en otro sistema de referencia: WCS_COBERTURA=Elevacion4083_5 EPSG_MDT=4083 (REGCAN95 / UTM 28N). Basta eso: GDAL
 #   lee el CRS del VRT y reproyecta a EPSG:3857 en el Warp. Cobertura y extension comprobadas con el WCS del IGN.
 #
+# Regiones grandes (Andalucia, Castilla y Leon...): MODO=parte y MODO=unir trabajan por trozos de z9 en vez de un DEM unico
+# (ver el bloque «Modos por trozos» mas abajo y scripts/relieve_plan.py). Sin MODO se hace lo de arriba (Mallorca).
+#
 # Requiere (apt en ubuntu-24.04): gdal-bin, python3-gdal, python3-numpy, tippecanoe; y `pmtiles` en el PATH.
 #
 # Pasos:
@@ -62,6 +65,194 @@ IFS=, read -r oeste sur este norte <<< "$BBOX"
 rm -rf "$trabajo"
 mkdir -p "$trabajo/bloques" "$salida"
 salida_abs="$(cd "$salida" && pwd)"
+
+# === Modos por trozos (regiones grandes) ===============================================================================
+# El modo completo (abajo, el de Mallorca) junta todo el MDT05 en un DEM unico: inviable para Andalucia (miles de millones de
+# pixeles). Estos modos trabajan por trozos (una tesela de z9 con su DEM de z13 de 8192 x 8192 px; plan en relieve_plan.py):
+#   MODO=parte  SUFIJO=es-an PARTE=2 PARTES=4 [VIAS_GZ=vias.tsv.gz]   una parte (como mucho 10 trozos) de la region SUFIJO.
+#               Por trozo: MDT05 por WCS -> relieve_trozos.py (teselas z9-z13 al MBTiles de la parte) -> perfil parcial de las vias
+#               -> curvas (gdal_contour + tippecanoe) -> se borra todo. Salida: relieve-parte-N.mbtiles, curvas-parte-N.mbtiles y
+#               perfil-parcial-N-<tx>-<ty>.tsv.gz. CATALOGO opcional (por defecto datos/regiones-es.json).
+#   MODO=unir   SUFIJO=es-an PARTES=4 PARTES_DIR=carpeta              une las partes: z7 y z8 desde las alturas de z9, comprueba la
+#               altura maxima (ALTURA_ESPERADA_M) -> relieve-$sufijo.pmtiles y curvas-$sufijo.pmtiles. El perfil de altura de las
+#               vias lo une `vias_notas.py perfil-unir` con los perfil-parcial-*.
+# VERIFICAR en la primera ejecucion: tiempo por trozo (estimado 8 min) y el disco (blocks ~0,7 GB + DEM 0,25 GB por trozo).
+aqui="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+modo="${MODO:-completo}"
+
+wcs_describir() {
+  local describe="$trabajo/describe.xml" etiquetas envolvente
+  echo "WCS: $wcs ($cobertura)"
+  curl -fsS --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 120 -G "$wcs" \
+    --data-urlencode "service=WCS" --data-urlencode "version=2.0.1" --data-urlencode "request=DescribeCoverage" \
+    --data-urlencode "coverageId=$cobertura" -o "$describe" \
+    || fallo "El WCS del IGN no responde ($wcs). Reintenta mas tarde: no hay otra fuente de elevacion configurada"
+  grep -q "$cobertura" "$describe" || fallo "El WCS del IGN no describe la cobertura $cobertura: $(head -c 300 "$describe")"
+  etiquetas="$(grep -o 'axisLabels="[^"]*"' "$describe" | head -n 1 | sed 's/^axisLabels="//; s/"$//' || true)"
+  read -r eje_x eje_y _ <<< "${etiquetas:-x y}"
+  # Envolvente de la cobertura en su CRS (minx miny maxx maxy, enteros dentro de ella): el WCS responde 400 a los bloques que
+  # no la cortan, asi que se recortan a ella y se saltan los que quedan fuera.
+  envolvente="$(grep -o '<gml:\(lower\|upper\)Corner>[^<]*' "$describe" | sed 's/.*>//' | head -n 2 | tr '\n' ' ' || true)"
+  env_x0=""; env_y0=""; env_x1=""; env_y1=""
+  if [ -n "$envolvente" ]; then
+    read -r env_x0 env_y0 env_x1 env_y1 <<< "$(awk '{ printf "%d %d %d %d\n", $1 + 1, $2 + 1, $3 - 1, $4 - 1 }' <<< "$envolvente")"
+  fi
+  echo "Ejes del subconjunto: $eje_x $eje_y; envolvente: ${env_x0:-?} ${env_y0:-?} ${env_x1:-?} ${env_y1:-?}"
+}
+
+# <oeste> <sur> <este> <norte> (WGS84) <carpeta>: descarga los bloques del MDT05 que cubren el recuadro y deja <carpeta>/mdt05.vrt.
+# Devuelve 3 (sin VRT) si ningun bloque cae dentro de la cobertura.
+descargar_mdt() {
+  local w=$1 s=$2 e=$3 n_=$4 dir=$5 recuadro x0 y0 x1 y1 x y x2 y2 n=0 destino sx0 sy0 sx1 sy1
+  rm -rf "$dir"
+  mkdir -p "$dir/bloques"
+  recuadro="$(printf '%s %s\n' "$w" "$s" "$e" "$s" "$w" "$n_" "$e" "$n_" \
+    | gdaltransform -s_srs '+proj=longlat +datum=WGS84 +no_defs' -t_srs "EPSG:$epsg_mdt" -output_xy \
+    | awk 'NR == 1 { x0 = x1 = $1; y0 = y1 = $2 }
+           { if ($1 < x0) x0 = $1; if ($1 > x1) x1 = $1; if ($2 < y0) y0 = $2; if ($2 > y1) y1 = $2 }
+           END { printf "%d %d %d %d\n", x0 - 500, y0 - 500, x1 + 500, y1 + 500 }')"
+  read -r x0 y0 x1 y1 <<< "$recuadro"
+  [ "$x1" -gt "$x0" ] && [ "$y1" -gt "$y0" ] || fallo "Recuadro invalido: $recuadro"
+  for ((y = y0; y < y1; y += bloque_m)); do
+    for ((x = x0; x < x1; x += bloque_m)); do
+      x2=$((x + bloque_m < x1 ? x + bloque_m : x1))
+      y2=$((y + bloque_m < y1 ? y + bloque_m : y1))
+      sx0=$((x - solape_m)); sy0=$((y - solape_m)); sx1=$((x2 + solape_m)); sy1=$((y2 + solape_m))
+      if [ -n "$env_x0" ]; then
+        [ "$sx0" -ge "$env_x0" ] || sx0=$env_x0
+        [ "$sy0" -ge "$env_y0" ] || sy0=$env_y0
+        [ "$sx1" -le "$env_x1" ] || sx1=$env_x1
+        [ "$sy1" -le "$env_y1" ] || sy1=$env_y1
+        if [ "$sx1" -le "$sx0" ] || [ "$sy1" -le "$sy0" ]; then continue; fi  # fuera de la cobertura
+      fi
+      n=$((n + 1))
+      destino="$dir/bloques/mdt05_$n.tif"
+      curl -fsS --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 30 --max-time 1800 -G "$wcs" \
+        --data-urlencode "service=WCS" --data-urlencode "version=2.0.1" --data-urlencode "request=GetCoverage" \
+        --data-urlencode "coverageId=$cobertura" --data-urlencode "format=image/tiff" \
+        --data-urlencode "subset=${eje_x}(${sx0},${sx1})" \
+        --data-urlencode "subset=${eje_y}(${sy0},${sy1})" -o "$destino" \
+        || fallo "El WCS del IGN fallo en el bloque $n x $x..$x2 y $y..$y2 (reintenta mas tarde)"
+      gdalinfo "$destino" > /dev/null 2>&1 \
+        || fallo "El bloque $n no es un GeoTIFF valido; respuesta del WCS: $(head -c 400 "$destino" | tr '\n' ' ')"
+    done
+  done
+  [ "$n" -gt 0 ] || return 3
+  echo "  bloques: $n ($(du -sh "$dir/bloques" | cut -f1))"
+  gdalbuildvrt -q "$dir/mdt05.vrt" "$dir"/bloques/*.tif
+}
+
+# <dem> <id>: curvas de nivel de un DEM -> $curvas_dir/curvas-<id>.mbtiles (ninguno si no hay curvas). Igual que el modo completo.
+curvas_de_trozo() {
+  local dem=$1 id=$2 tipo condicion marca lineas d="$trabajo/curvas-trozo" mb=()
+  rm -rf "$d"
+  mkdir -p "$d"
+  gdal_contour -q -i 10 -a ele -f GPKG -nln contour "$dem" "$d/curvas.gpkg"
+  for tipo in indice fina; do
+    if [ "$tipo" = indice ]; then
+      condicion="CAST(ROUND(ele) AS INTEGER) % 50 = 0"
+      marca=1
+    else
+      condicion="CAST(ROUND(ele) AS INTEGER) % 50 <> 0"
+      marca=0
+    fi
+    ogr2ogr -f GeoJSONSeq -t_srs EPSG:4326 -lco COORDINATE_PRECISION=6 \
+      -sql "SELECT CAST(ROUND(ele) AS INTEGER) AS ele, $marca AS indice, geom FROM contour WHERE ele > 0 AND $condicion" \
+      "$d/curvas-$tipo.geojsonl" "$d/curvas.gpkg"
+    lineas="$(wc -l < "$d/curvas-$tipo.geojsonl")"
+    echo "  curvas $tipo: $lineas lineas"
+    if [ "$lineas" -gt 0 ]; then
+      if [ "$tipo" = indice ]; then zmin_t=$zmin_curvas; else zmin_t=$zmin_curvas_finas; fi
+      tippecanoe -q -f -P -l curvas -Z"$zmin_t" -z"$zmax_curvas" --drop-densest-as-needed -A "$atribucion" \
+        -o "$d/curvas-$tipo.mbtiles" "$d/curvas-$tipo.geojsonl"
+      mb+=("$d/curvas-$tipo.mbtiles")
+    fi
+  done
+  if [ "${#mb[@]}" -gt 0 ]; then
+    tile-join -q -f -o "$curvas_dir/curvas-$id.mbtiles" "${mb[@]}"
+  fi
+  rm -rf "$d"
+}
+
+modo_parte() {
+  : "${PARTE:?Falta PARTE}" "${PARTES:?Falta PARTES}"
+  local lista="$trabajo/trozos.tsv" total k=0 parte_mb="$trabajo/relieve-parte.mbtiles" dir="$trabajo/trozo" r
+  local tx ty minx miny maxx maxy w_wcs s_wcs e_wcs n_wcs w s e n
+  curvas_dir="$trabajo/curvas"
+  parciales_dir="$trabajo/perfil"
+  mkdir -p "$curvas_dir" "$parciales_dir"
+  "$python_gdal" -I "$aqui/relieve_plan.py" --region "$SUFIJO" --parte "$PARTE" --de "$PARTES" --tsv \
+    ${CATALOGO:+--catalogo "$CATALOGO"} > "$lista" || fallo "No se pudo calcular el plan de trozos de $SUFIJO"
+  total="$(wc -l < "$lista")"
+  [ "$total" -gt 0 ] || fallo "La parte $PARTE/$PARTES de $SUFIJO no tiene trozos"
+  echo "Parte $PARTE/$PARTES de $SUFIJO: $total trozos"
+  wcs_describir
+  while read -r tx ty minx miny maxx maxy w_wcs s_wcs e_wcs n_wcs w s e n <&3; do
+    k=$((k + 1))
+    echo "== Trozo $k/$total: z9 $tx,$ty ($(date -u +%H:%M:%S))"
+    r=0
+    descargar_mdt "$w_wcs" "$s_wcs" "$e_wcs" "$n_wcs" "$dir" || r=$?
+    if [ "$r" -eq 3 ]; then
+      echo "::warning::El trozo $tx,$ty queda fuera de la cobertura del MDT05: se salta"
+      continue
+    fi
+    # (en `|| r=$?` el `set -e` no actua dentro de la funcion: se comprueba aqui lo que no sea un `fallo` explicito)
+    { [ "$r" -eq 0 ] && [ -s "$dir/mdt05.vrt" ]; } || fallo "No se pudo preparar el MDT05 del trozo $tx,$ty (codigo $r)"
+    "$python_gdal" -I "$aqui/relieve_trozos.py" trozo --vrt "$dir/mdt05.vrt" --tx "$tx" --ty "$ty" \
+      --bounds "$minx,$miny,$maxx,$maxy" --mbtiles "$parte_mb" --dem "$dir/dem.tif" --altura-max "$altura_max" \
+      || fallo "relieve_trozos.py fallo en el trozo $tx,$ty"
+    if [ -n "${VIAS_GZ:-}" ]; then
+      "$python_gdal" -I "$aqui/vias_notas.py" perfil-parcial "$VIAS_GZ" "$dir/mdt05.vrt" "$w,$s,$e,$n" \
+        "$parciales_dir/perfil-parcial-$PARTE-$tx-$ty.tsv.gz" --altura-max-valida "$altura_max" \
+        || fallo "El perfil parcial fallo en el trozo $tx,$ty"
+    fi
+    if [ -s "$dir/dem.tif" ]; then
+      curvas_de_trozo "$dir/dem.tif" "$tx-$ty"
+    fi
+    rm -rf "$dir"
+  done 3< "$lista"
+  [ -s "$parte_mb" ] || fallo "La parte $PARTE/$PARTES de $SUFIJO no genero ninguna tesela de relieve"
+  cp "$parte_mb" "$salida_abs/relieve-parte-$PARTE.mbtiles"
+  local curvas=("$curvas_dir"/curvas-*.mbtiles)
+  if [ -e "${curvas[0]}" ]; then
+    tile-join -q -f -o "$salida_abs/curvas-parte-$PARTE.mbtiles" "${curvas[@]}"
+  else
+    echo "::warning::La parte $PARTE/$PARTES de $SUFIJO no tiene curvas de nivel"
+  fi
+  local parciales=("$parciales_dir"/perfil-parcial-*.tsv.gz)
+  if [ -e "${parciales[0]}" ]; then cp "${parciales[@]}" "$salida_abs/"; fi
+  ls -l "$salida_abs"
+}
+
+modo_unir() {
+  : "${PARTES:?Falta PARTES}" "${PARTES_DIR:?Falta PARTES_DIR}"
+  local relieves=("$PARTES_DIR"/relieve-parte-*.mbtiles) curvas=("$PARTES_DIR"/curvas-parte-*.mbtiles)
+  [ -e "${relieves[0]}" ] || fallo "No hay relieve-parte-*.mbtiles en $PARTES_DIR"
+  [ "${#relieves[@]}" -eq "$PARTES" ] || fallo "Faltan partes de relieve de $SUFIJO: hay ${#relieves[@]} de $PARTES"
+  [ -e "${curvas[0]}" ] || fallo "No hay curvas-parte-*.mbtiles en $PARTES_DIR"
+  "$python_gdal" -I "$aqui/relieve_trozos.py" unir --salida "$trabajo/relieve.mbtiles" --bbox "$BBOX" \
+    --nombre "Relieve $SUFIJO (Terrarium)" --atribucion "$atribucion" --altura-esperada "$altura_esperada" "${relieves[@]}" \
+    || fallo "No se pudieron unir las partes de relieve de $SUFIJO"
+  rm -f "$trabajo/relieve-$sufijo.pmtiles" "$trabajo/curvas-$sufijo.pmtiles"
+  pmtiles convert "$trabajo/relieve.mbtiles" "$trabajo/relieve-$sufijo.pmtiles"
+  pmtiles show "$trabajo/relieve-$sufijo.pmtiles"
+  tile-join -q -f -o "$trabajo/curvas.mbtiles" "${curvas[@]}"
+  pmtiles convert "$trabajo/curvas.mbtiles" "$trabajo/curvas-$sufijo.pmtiles"
+  pmtiles show "$trabajo/curvas-$sufijo.pmtiles"
+  [ -s "$trabajo/relieve-$sufijo.pmtiles" ] || fallo "relieve-$sufijo.pmtiles esta vacio"
+  [ -s "$trabajo/curvas-$sufijo.pmtiles" ] || fallo "curvas-$sufijo.pmtiles esta vacio"
+  cp "$trabajo/relieve-$sufijo.pmtiles" "$trabajo/curvas-$sufijo.pmtiles" "$salida_abs/"
+  echo "relieve-$sufijo.pmtiles: $(stat -c %s "$salida_abs/relieve-$sufijo.pmtiles") bytes"
+  echo "curvas-$sufijo.pmtiles: $(stat -c %s "$salida_abs/curvas-$sufijo.pmtiles") bytes"
+}
+
+case "$modo" in
+  parte) modo_parte; exit 0 ;;
+  unir) modo_unir; exit 0 ;;
+  completo) ;;
+  *) fallo "MODO desconocido: $modo (completo, parte o unir)" ;;
+esac
+# === Fin de los modos por trozos; sigue el modo completo ===============================================================
 
 # --- 1. MDT05 por WCS ---------------------------------------------------------------------------------------------
 echo "WCS: $wcs ($cobertura)"
