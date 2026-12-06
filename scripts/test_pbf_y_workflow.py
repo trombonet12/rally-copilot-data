@@ -138,9 +138,124 @@ class PbfShTest(unittest.TestCase):
             self.assertEqual(self._ejecutar(t, destino, falla_geofabrik=False, PBF_SOLO_VERIFICAR="1").returncode, 1)
 
     def test_sintaxis_de_los_scripts_de_pbf(self):
-        for nombre in ("pbf.sh", "pbf-regiones.sh"):
+        for nombre in ("pbf.sh", "pbf-regiones.sh", "mvn-package.sh"):
             r = subprocess.run([BASH, "-n", os.path.join(AQUI, nombre)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
+
+
+OSMIUM_FALSO = """#!/usr/bin/env bash
+# Falso `osmium extract --config <json> ...`: escribe <directory>/<output> de cada extracto; falla segun el entorno.
+config=""
+while [ $# -gt 0 ]; do
+  case "$1" in --config) config="$2"; shift 2 ;; *) shift ;; esac
+done
+salidas="$(grep -o '"output":"[^"]*"' "$config" | cut -d'"' -f4)"
+directorio="$(grep -o '"directory":"[^"]*"' "$config" | cut -d'"' -f4)"
+n="$(printf '%s\n' "$salidas" | wc -l)"
+echo "$n $(printf '%s ' $salidas)" >> "$(dirname "$0")/llamadas.txt"
+if [ "$FALLA_TANDA" = "1" ] && [ "$n" -gt 1 ]; then exit 3; fi
+for s in $salidas; do
+  id="${s%%/*}"
+  case ",$FALLA_IDS," in *,"$id",*) exit 3 ;; esac
+  mkdir -p "$directorio/$id"
+  printf 'recorte-%s' "$id" > "$directorio/$s"
+done
+"""
+
+
+@unittest.skipUnless(BASH, "bash no disponible")
+class PbfRegionesTest(unittest.TestCase):
+    """pbf-regiones.sh con `curl` y `osmium` falsos: tandas, repeticion region a region y fallo de una sola region."""
+
+    IDS = "es-ct,es-ga,es-md,es-pv"  # + es-ib (siempre)
+
+    def _ejecutar(self, t, **entorno):
+        python = sys.executable.replace("\\", "/")  # el `python3` del PATH puede no existir (Windows): se usa este
+        for nombre, contenido in (("curl", CURL_FALSO), ("osmium", OSMIUM_FALSO),
+                                  ("python3", f'#!/usr/bin/env bash\nexec "{python}" "$@"\n')):
+            ruta = os.path.join(t, nombre)
+            with open(ruta, "w", encoding="utf-8", newline="\n") as f:
+                f.write(contenido)
+            os.chmod(ruta, os.stat(ruta).st_mode | stat.S_IEXEC)
+        contenido = b"spain-de-prueba"
+        env = {**os.environ, "PATH": t + os.pathsep + os.environ["PATH"], "MD5_PRUEBA": hashlib.md5(contenido).hexdigest(),
+               "CONTENIDO_PRUEBA": contenido.decode(), "FALLA_GEOFABRIK": "0", "ES_URLS": "https://download.geofabrik.de/e/spain.osm.pbf",
+               "CANARIAS_URL": "https://download.geofabrik.de/c.osm.pbf", "PBF_MEM_KB": "100000000", "PBF_TANDA": "2",
+               "FALLA_TANDA": "0", "FALLA_IDS": "", **entorno}
+        salida = os.path.join(t, "pbf")
+        return subprocess.run([BASH, os.path.join(AQUI, "pbf-regiones.sh"), self.IDS, salida, os.path.join(t, "descargas")],
+                              env=env, capture_output=True, text=True), salida
+
+    def _llamadas(self, t):
+        with open(os.path.join(t, "llamadas.txt"), encoding="utf-8") as f:
+            return [int(linea.split()[0]) for linea in f if linea.strip()]
+
+    def test_recorta_por_tandas_y_escribe_el_md5_de_cada_region(self):
+        with tempfile.TemporaryDirectory() as t:
+            r, salida = self._ejecutar(t)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self._llamadas(t), [2, 2, 1])  # 5 regiones en tandas de 2
+            self.assertEqual(sorted(os.listdir(salida)), ["es-ct", "es-ga", "es-ib", "es-md", "es-pv"])
+            for i in os.listdir(salida):
+                with open(os.path.join(salida, i, "region.osm.pbf"), "rb") as f:
+                    esperado = hashlib.md5(f.read()).hexdigest()
+                with open(os.path.join(salida, i, "region.osm.pbf.md5"), encoding="utf-8") as f:
+                    self.assertTrue(f.read().startswith(esperado), i)
+
+    def test_si_falla_una_tanda_se_repite_region_a_region(self):
+        with tempfile.TemporaryDirectory() as t:
+            r, salida = self._ejecutar(t, FALLA_TANDA="1")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(sorted(os.listdir(salida)), ["es-ct", "es-ga", "es-ib", "es-md", "es-pv"])
+            self.assertIn("se repite region a region", r.stdout)
+            self.assertEqual(self._llamadas(t), [2, 1, 1, 2, 1, 1, 1])
+
+    def test_si_una_region_falla_solo_ella_se_queda_sin_pbf(self):
+        with tempfile.TemporaryDirectory() as t:
+            r, salida = self._ejecutar(t, FALLA_IDS="es-ga")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("Regiones sin PBF: es-ga", r.stdout)
+            self.assertEqual(sorted(os.listdir(salida)), ["es-ct", "es-ib", "es-md", "es-pv"])
+            for i in os.listdir(salida):
+                self.assertTrue(os.path.getsize(os.path.join(salida, i, "region.osm.pbf.md5")) > 0, i)
+
+
+MVN_FALSO = """#!/usr/bin/env bash
+echo "$*" >> "$(dirname "$0")/mvn.txt"
+n="$(wc -l < "$(dirname "$0")/mvn.txt")"
+[ "$n" -gt "$MVN_FALLOS" ]
+"""
+
+
+@unittest.skipUnless(BASH, "bash no disponible")
+class MvnPackageTest(unittest.TestCase):
+    def _ejecutar(self, fallos, intentos="6"):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t, ignore_errors=True)
+        ruta = os.path.join(t, "mvn")
+        with open(ruta, "w", encoding="utf-8", newline="\n") as f:
+            f.write(MVN_FALSO)
+        os.chmod(ruta, os.stat(ruta).st_mode | stat.S_IEXEC)
+        env = {**os.environ, "PATH": t + os.pathsep + os.environ["PATH"], "MVN_FALLOS": str(fallos), "MVN_ESPERA": "0",
+               "MVN_INTENTOS": intentos}
+        r = subprocess.run([BASH, os.path.join(AQUI, "mvn-package.sh")], env=env, capture_output=True, text=True)
+        with open(os.path.join(t, "mvn.txt"), encoding="utf-8") as f:
+            return r, f.read().splitlines()
+
+    def test_alterna_central_y_espejo_hasta_que_funciona(self):
+        r, llamadas = self._ejecutar(fallos=3)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(llamadas), 4)
+        self.assertNotIn("-s ", llamadas[0])  # intento 1: Central
+        self.assertIn("-s ", llamadas[1])  # intento 2: espejo
+        self.assertNotIn("-s ", llamadas[2])
+        self.assertIn("-s ", llamadas[3])
+        self.assertTrue(all("-U package -DskipTests" in x for x in llamadas))
+
+    def test_falla_si_agota_los_intentos(self):
+        r, llamadas = self._ejecutar(fallos=99, intentos="3")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(llamadas), 3)
 
 
 class WorkflowPbfTest(unittest.TestCase):
@@ -153,6 +268,18 @@ class WorkflowPbfTest(unittest.TestCase):
         for i in subidos:  # cada subida es condicional: solo existen las regiones pedidas
             self.assertIn(f"hashFiles('trabajo/pbf/{i}/region.osm.pbf') != ''", pbf)
         self.assertIn("download.openstreetmap.fr", pbf)  # espejo
+
+    def test_un_fallo_del_recorte_no_impide_subir_las_regiones_que_si_salieron(self):
+        pbf = _job(_workflow(), "pbf")
+        self.assertIn("name: Liberar disco del runner", pbf)
+        self.assertLess(pbf.index("Liberar disco del runner"), pbf.index("scripts/pbf-regiones.sh"))
+        for i in re.findall(r"^          name: pbf-(es-[a-z]{2})$", pbf, re.M):
+            self.assertIn(f"if: ${{{{ !cancelled() && hashFiles('trabajo/pbf/{i}/region.osm.pbf') != '' }}}}", pbf)
+
+    def test_maven_se_reintenta_con_el_espejo_en_los_tres_jobs_de_planetiler(self):
+        texto = _workflow()
+        self.assertNotIn("for intento in 1 2 3 4", texto)
+        self.assertEqual(texto.count('bash "$GITHUB_WORKSPACE/scripts/mvn-package.sh"'), 3)
 
     def test_los_jobs_de_region_y_relieve_solo_verifican_el_artefacto(self):
         texto = _workflow()
