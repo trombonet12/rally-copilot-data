@@ -100,6 +100,27 @@ wcs_describir() {
   echo "Ejes del subconjunto: $eje_x $eje_y; envolvente: ${env_x0:-?} ${env_y0:-?} ${env_x1:-?} ${env_y1:-?}"
 }
 
+# <destino> <x0> <x1> <y0> <y1>: un bloque del MDT05 por WCS. El WCS del IGN corta o responde 5xx/XML de error (con 200)
+# cuando le llegan muchas peticiones a la vez (varias partes de relieve en paralelo): 4 rondas, cada una con los reintentos de
+# curl y, si la respuesta no es un GeoTIFF valido o curl falla, una espera creciente (30, 60, 120 s) antes de la siguiente.
+bajar_bloque() {
+  local destino=$1 x0=$2 x1=$3 y0=$4 y1=$5 ronda
+  for ronda in 1 2 3 4; do
+    rm -f "$destino"
+    if curl -fsS --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 30 --max-time 1800 -G "$wcs" \
+        --data-urlencode "service=WCS" --data-urlencode "version=2.0.1" --data-urlencode "request=GetCoverage" \
+        --data-urlencode "coverageId=$cobertura" --data-urlencode "format=image/tiff" \
+        --data-urlencode "subset=${eje_x}(${x0},${x1})" \
+        --data-urlencode "subset=${eje_y}(${y0},${y1})" -o "$destino" \
+      && gdalinfo "$destino" > /dev/null 2>&1; then
+      return 0
+    fi
+    echo "::warning::WCS del IGN: bloque ${eje_x}(${x0},${x1}) ${eje_y}(${y0},${y1}) fallido (ronda $ronda de 4)"
+    [ "$ronda" -lt 4 ] && sleep $((30 * (1 << (ronda - 1))))
+  done
+  return 1
+}
+
 # <oeste> <sur> <este> <norte> (WGS84) <carpeta>: descarga los bloques del MDT05 que cubren el recuadro y deja <carpeta>/mdt05.vrt.
 # Devuelve 3 (sin VRT) si ningun bloque cae dentro de la cobertura.
 descargar_mdt() {
@@ -127,14 +148,8 @@ descargar_mdt() {
       fi
       n=$((n + 1))
       destino="$dir/bloques/mdt05_$n.tif"
-      curl -fsS --retry 3 --retry-delay 10 --retry-all-errors --connect-timeout 30 --max-time 1800 -G "$wcs" \
-        --data-urlencode "service=WCS" --data-urlencode "version=2.0.1" --data-urlencode "request=GetCoverage" \
-        --data-urlencode "coverageId=$cobertura" --data-urlencode "format=image/tiff" \
-        --data-urlencode "subset=${eje_x}(${sx0},${sx1})" \
-        --data-urlencode "subset=${eje_y}(${sy0},${sy1})" -o "$destino" \
-        || fallo "El WCS del IGN fallo en el bloque $n x $x..$x2 y $y..$y2 (reintenta mas tarde)"
-      gdalinfo "$destino" > /dev/null 2>&1 \
-        || fallo "El bloque $n no es un GeoTIFF valido; respuesta del WCS: $(head -c 400 "$destino" | tr '\n' ' ')"
+      bajar_bloque "$destino" "$sx0" "$sx1" "$sy0" "$sy1" \
+        || fallo "El WCS del IGN fallo en el bloque $n x $x..$x2 y $y..$y2 tras reintentar con esperas (reintenta mas tarde): $(head -c 400 "$destino" 2>/dev/null | tr '\n' ' ')"
     done
   done
   [ "$n" -gt 0 ] || return 3
@@ -199,11 +214,14 @@ modo_parte() {
     # (en `|| r=$?` el `set -e` no actua dentro de la funcion: se comprueba aqui lo que no sea un `fallo` explicito)
     { [ "$r" -eq 0 ] && [ -s "$dir/mdt05.vrt" ]; } || fallo "No se pudo preparar el MDT05 del trozo $tx,$ty (codigo $r)"
     "$python_gdal" -I "$aqui/relieve_trozos.py" trozo --vrt "$dir/mdt05.vrt" --tx "$tx" --ty "$ty" \
-      --bounds "$minx,$miny,$maxx,$maxy" --mbtiles "$parte_mb" --dem "$dir/dem.tif" --altura-max "$altura_max" \
+      --bounds="$minx,$miny,$maxx,$maxy" --mbtiles "$parte_mb" --dem "$dir/dem.tif" --altura-max "$altura_max" \
       || fallo "relieve_trozos.py fallo en el trozo $tx,$ty"
     if [ -n "${VIAS_GZ:-}" ]; then
-      "$python_gdal" -I "$aqui/vias_notas.py" perfil-parcial "$VIAS_GZ" "$dir/mdt05.vrt" "$w,$s,$e,$n" \
-        "$parciales_dir/perfil-parcial-$PARTE-$tx-$ty.tsv.gz" --altura-max-valida "$altura_max" \
+      # `--bounds=` y `--` (y no `--bounds "-19451,..."` ni un recorte posicional «-4.5,...»): argparse toma por una opcion
+      # cualquier argumento que empiece por «-» y no sea un numero solo, y las teselas al oeste de Greenwich (tx < 256)
+      # tienen minx y oeste negativos (run 47646912002: «argument --bounds: expected one argument» en todas las partes).
+      "$python_gdal" -I "$aqui/vias_notas.py" perfil-parcial --altura-max-valida "$altura_max" -- \
+        "$VIAS_GZ" "$dir/mdt05.vrt" "$w,$s,$e,$n" "$parciales_dir/perfil-parcial-$PARTE-$tx-$ty.tsv.gz" \
         || fallo "El perfil parcial fallo en el trozo $tx,$ty"
     fi
     if [ -s "$dir/dem.tif" ]; then
@@ -230,7 +248,7 @@ modo_unir() {
   [ -e "${relieves[0]}" ] || fallo "No hay relieve-parte-*.mbtiles en $PARTES_DIR"
   [ "${#relieves[@]}" -eq "$PARTES" ] || fallo "Faltan partes de relieve de $SUFIJO: hay ${#relieves[@]} de $PARTES"
   [ -e "${curvas[0]}" ] || fallo "No hay curvas-parte-*.mbtiles en $PARTES_DIR"
-  "$python_gdal" -I "$aqui/relieve_trozos.py" unir --salida "$trabajo/relieve.mbtiles" --bbox "$BBOX" \
+  "$python_gdal" -I "$aqui/relieve_trozos.py" unir --salida "$trabajo/relieve.mbtiles" --bbox="$BBOX" \
     --nombre "Relieve $SUFIJO (Terrarium)" --atribucion "$atribucion" --altura-esperada "$altura_esperada" "${relieves[@]}" \
     || fallo "No se pudieron unir las partes de relieve de $SUFIJO"
   rm -f "$trabajo/relieve-$sufijo.pmtiles" "$trabajo/curvas-$sufijo.pmtiles"
