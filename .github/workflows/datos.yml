@@ -1412,7 +1412,9 @@ jobs:
           huerfanos="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft             --jq '.[] | select(.isDraft and (.tagName | startswith("datos-"))) | .tagName')"
           for t in $huerfanos; do
             echo "Borrando borrador huerfano $t"
-            gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag -y
+            # Un borrador no tiene etiqueta creada: sin --cleanup-tag; si no se puede borrar, se avisa y se sigue.
+            gh release delete "$t" --repo "$GITHUB_REPOSITORY" -y \
+              || echo "::warning::No se pudo borrar el borrador $t"
           done
 
       # Si no se regenera, el satelite viene de la ultima release y debe coincidir con el SHA-256 de su manifest.
