@@ -19,9 +19,10 @@ name: Datos Mallorca y regiones
 # Regiones (H43, contrato en docs/investigacion/espana.md del repo de la app): ademas de Mallorca, el pipeline genera los
 # datos por comunidad autonoma (`mapa-es-ib.pmtiles`, `vias-es-ib.tsv.gz`...) y publica `regiones.json` junto al
 # `manifest.json` de siempre (que no cambia). Jobs nuevos:
-#   pbf             (contents: read) -> baja el PBF de Geofabrik de cada region UNA vez (max-parallel 2, reintentos largos en
-#                                       scripts/pbf.sh) y lo comparte como artefacto `pbf-<id>` con region, relieve_parte y
-#                                       relieve_unir (que lo verifican y, si falta, lo bajan ellos).
+#   pbf             (contents: read) -> baja spain-latest UNA vez (Geofabrik o su espejo de openstreetmap.fr; scripts/pbf.sh),
+#                                       lo recorta por region con `osmium extract` (scripts/pbf-regiones.sh) y comparte cada
+#                                       recorte como artefacto `pbf-<id>` con build (Mallorca), region, relieve_parte y
+#                                       relieve_unir (que solo lo verifican: no van a Geofabrik por su cuenta).
 #   region          (contents: read) -> matriz region x componente (mapa, valhalla, datos); cada componente en su job para
 #                                       no pasar de 6 h ni de la RAM/disco del runner. Sin token. max-parallel 6.
 #   relieve_parte   (contents: read) -> relieve, curvas y perfil de altura parcial de una PARTE de los trozos de una region
@@ -85,6 +86,8 @@ env:
   PMTILES: '1.31.2'
   PMTILES_SHA256: 3ed7dbf4ec2e6dfe5e25b6f70d1ffc932729f93c86db353bf514dd71010a312f
   GEOFABRIK: https://download.geofabrik.de/europe/spain/islas-baleares-latest.osm.pbf
+  # Espejo de download.openstreetmap.fr (con su .md5) por si Geofabrik corta las conexiones de las IP de GitHub.
+  GEOFABRIK_ESPEJO: https://download.openstreetmap.fr/extracts/europe/spain/illes_balears.osm.pbf
   # NAP de la DGT: cabinas de cinemometro y tramos de velocidad media (DATEX II v1, publico y sin clave).
   DGT_RADARES: https://nap.dgt.es/datex2/dgt/PredefinedLocationsPublication/radares/content.xml
   # Debe coincidir con la version de Valhalla que lleva valhalla-mobile (0.6.4 -> submodulo Valhalla 3.9.1).
@@ -113,8 +116,7 @@ jobs:
       matriz_relieve: ${{ steps.reg.outputs.matriz_relieve }}
       hay_relieve: ${{ steps.reg.outputs.hay_relieve }}
       matriz_unir: ${{ steps.reg.outputs.matriz_unir }}
-      matriz_pbf: ${{ steps.reg.outputs.matriz_pbf }}
-      hay_pbf: ${{ steps.reg.outputs.hay_pbf }}
+      regiones_pbf: ${{ steps.reg.outputs.regiones_pbf }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -190,10 +192,8 @@ jobs:
           fi
           hay_regiones=false
           if [ "$matriz" != '{"include":[]}' ]; then hay_regiones=true; fi
-          # PBF de Geofabrik de cada region: se baja una vez (job `pbf`) y se comparte; mapa, valhalla, datos y relieve lo reciben.
-          matriz_pbf="$(python3 -I scripts/regiones.py matriz --tipo pbf --regiones "$regiones")"
-          hay_pbf=false
-          if [ "$matriz_pbf" != '{"include":[]}' ]; then hay_pbf=true; fi
+          # PBF de cada region: el job `pbf` baja spain-latest UNA vez y recorta estas (es-ib siempre: Mallorca sale de el).
+          regiones_pbf="$(python3 -I scripts/regiones.py ids --regiones "$regiones" --siempre es-ib)"
           hay_relieve=false
           if [ "$matriz_relieve" != '{"include":[]}' ]; then hay_relieve=true; fi
           hay_publicar=false
@@ -209,13 +209,15 @@ jobs:
             echo "matriz_relieve=$matriz_relieve"
             echo "hay_relieve=$hay_relieve"
             echo "matriz_unir=$matriz_unir"
-            echo "matriz_pbf=$matriz_pbf"
-            echo "hay_pbf=$hay_pbf"
+            echo "regiones_pbf=$regiones_pbf"
           } >> "$GITHUB_OUTPUT"
 
   build:
     name: Generar datos
-    needs: decidir
+    # Mallorca sale de pbf-es-ib (job `pbf`: una sola descarga de spain-latest). Si `pbf` falla, este job, que es el que
+    # necesitan las apps antiguas, baja Baleares por su cuenta (Geofabrik y el espejo de openstreetmap.fr), no se salta.
+    needs: [decidir, pbf]
+    if: ${{ !cancelled() && needs.decidir.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:
@@ -270,15 +272,23 @@ jobs:
       - name: Carpetas de trabajo
         run: mkdir -p salida trabajo/data/sources
 
-      - name: PBF de Baleares (Geofabrik) recortado a Mallorca
+      - name: PBF de Baleares (artefacto del job pbf)
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pbf-es-ib
+          path: trabajo/geofabrik
+
+      # Verifica el PBF del artefacto (pbf.sh no baja nada si su MD5 coincide). Solo si falta, baja el de Baleares por su cuenta
+      # (Geofabrik y su espejo): el unico job que lo hace, y solo si `pbf` ha fallado entero.
+      - name: PBF de Baleares recortado a Mallorca
+        env:
+          GEOFABRIK_REGION: ${{ env.GEOFABRIK }} ${{ env.GEOFABRIK_ESPEJO }}
         run: |
           set -euo pipefail
-          mkdir -p trabajo/geofabrik
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/geofabrik/islas-baleares-latest.osm.pbf "$GEOFABRIK"
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/geofabrik/islas-baleares-latest.osm.pbf.md5 "${GEOFABRIK}.md5"
-          (cd trabajo/geofabrik && md5sum -c islas-baleares-latest.osm.pbf.md5)
+          bash scripts/pbf.sh trabajo/geofabrik
           osmium extract -b "$BBOX" --strategy=complete_ways --overwrite \
-            -o trabajo/data/sources/mallorca.osm.pbf trabajo/geofabrik/islas-baleares-latest.osm.pbf
+            -o trabajo/data/sources/mallorca.osm.pbf trabajo/geofabrik/region.osm.pbf
           osmium fileinfo trabajo/data/sources/mallorca.osm.pbf
 
       # Radares fijos, de tramo y zonas de radar movil: XML de la DGT + OSM (relaciones enforcement) -> un TSV de pocos KB
@@ -475,7 +485,7 @@ jobs:
         run: |
           set -euo pipefail
           osmium tags-filter --overwrite -o trabajo/limites-municipios.osm.pbf \
-            trabajo/geofabrik/islas-baleares-latest.osm.pbf r/admin_level=8
+            trabajo/geofabrik/region.osm.pbf r/admin_level=8
           python -I scripts/busqueda.py trabajo/data/sources/mallorca.osm.pbf salida/busqueda-mallorca.sqlite \
             --limites trabajo/limites-municipios.osm.pbf
 
@@ -664,12 +674,14 @@ jobs:
           set -euo pipefail
           mkdir -p salida trabajo/data/sources
           # scripts/pbf.sh: reintentos largos y verificacion del .md5 (run 47646912002: curl 7 «Couldn't connect to server»).
-          for url in https://download.geofabrik.de/europe/spain-latest.osm.pbf \
-                     https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf; do
-            GEOFABRIK_REGION="$url" bash scripts/pbf.sh "trabajo/dl"
-            mv trabajo/dl/region.osm.pbf "trabajo/$(basename "$url")"
-            rm -rf trabajo/dl
-          done
+          # España con el espejo de download.openstreetmap.fr (que ya trae Canarias: merge deduplica) si Geofabrik corta.
+          GEOFABRIK_REGION="https://download.geofabrik.de/europe/spain-latest.osm.pbf https://download.openstreetmap.fr/extracts/europe/spain.osm.pbf" \
+            bash scripts/pbf.sh trabajo/dl
+          mv trabajo/dl/region.osm.pbf trabajo/spain-latest.osm.pbf
+          rm -rf trabajo/dl
+          GEOFABRIK_REGION="https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf" bash scripts/pbf.sh trabajo/dl
+          mv trabajo/dl/region.osm.pbf trabajo/canary-islands-latest.osm.pbf
+          rm -rf trabajo/dl
           osmium merge --overwrite -o trabajo/espana.osm.pbf trabajo/spain-latest.osm.pbf trabajo/canary-islands-latest.osm.pbf
           rm -f trabajo/spain-latest.osm.pbf trabajo/canary-islands-latest.osm.pbf
           ls -l trabajo/espana.osm.pbf
@@ -734,38 +746,232 @@ jobs:
           retention-days: 2
           compression-level: 0
 
-  # PBF de Geofabrik de cada region, bajado UNA vez y compartido como artefacto `pbf-<id>` con los jobs `region` (mapa,
-  # valhalla, datos), `relieve_parte` y `relieve_unir`. Antes cada uno lo bajaba por su cuenta (3 + N descargas de la misma region,
-  # hasta 14 jobs a la vez) y Geofabrik cortaba las conexiones («Failed to connect ... Couldn't connect to server», curl 7;
-  # run 47639996042: 57 jobs). Concurrencia baja (3) y reintentos largos en scripts/pbf.sh. Sin token.
+  # PBF de cada region: UNA sola descarga de spain-latest (Geofabrik, con el espejo de download.openstreetmap.fr si Geofabrik
+  # corta) recortada con `osmium extract` y el contorno de datos/regiones-es.json, y compartida como artefacto `pbf-<id>` con
+  # los jobs `build` (Mallorca, sale de pbf-es-ib), `region` (mapa, valhalla, datos), `relieve_parte` y `relieve_unir`.
+  # Antes eran 19 descargas (una por region, mas las de Mallorca y el pack base) y Geofabrik cortaba las conexiones de las IP
+  # de GitHub («Couldn't connect to server», curl 7) aunque hubiera reintentos y max-parallel 2: run 47662986663 (es-ar, es-cl,
+  # es-vc y el propio «Generar datos» de Mallorca). Las regiones elegidas mas es-ib (siempre); Canarias no va en el spain-latest
+  # de Geofabrik: se baja aparte (60 MB) salvo que la descarga salga del espejo, que si la incluye. Si Canarias falla solo
+  # se queda sin artefacto es-cn. Un paso de subida por region (el catalogo fija 19; test_workflow.py vigila que esten todas).
+  # Sin token. Disco: ~1,5 GB de spain-latest + ~2 GB de recortes.
   pbf:
-    name: PBF ${{ matrix.id }}
+    name: PBF de las regiones
     needs: decidir
-    if: needs.decidir.outputs.hay_pbf == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     defaults:
       run:
         shell: bash
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix: ${{ fromJSON(needs.decidir.outputs.matriz_pbf) }}
     env:
-      GEOFABRIK_REGION: ${{ matrix.geofabrik }}
+      ES_URLS: >-
+        https://download.geofabrik.de/europe/spain-latest.osm.pbf
+        https://download.openstreetmap.fr/extracts/europe/spain.osm.pbf
+      CANARIAS_URL: https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf
+      REGIONES_PBF: ${{ needs.decidir.outputs.regiones_pbf }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: PBF de Geofabrik de la region
-        run: bash scripts/pbf.sh trabajo
+      - name: Herramienta osmium-tool
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends osmium-tool
+          osmium --version
+      - name: Descargar spain-latest y recortar las regiones
+        run: bash scripts/pbf-regiones.sh "$REGIONES_PBF" trabajo/pbf trabajo/descargas
+      - name: Resumen
+        run: ls -l trabajo/pbf/*/region.osm.pbf
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Artefacto es-an
+        if: hashFiles('trabajo/pbf/es-an/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pbf-${{ matrix.id }}
-          path: trabajo/
+          name: pbf-es-an
+          path: trabajo/pbf/es-an/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-ar
+        if: hashFiles('trabajo/pbf/es-ar/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-ar
+          path: trabajo/pbf/es-ar/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-as
+        if: hashFiles('trabajo/pbf/es-as/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-as
+          path: trabajo/pbf/es-as/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-ib
+        if: hashFiles('trabajo/pbf/es-ib/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-ib
+          path: trabajo/pbf/es-ib/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-cn
+        if: hashFiles('trabajo/pbf/es-cn/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-cn
+          path: trabajo/pbf/es-cn/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-cb
+        if: hashFiles('trabajo/pbf/es-cb/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-cb
+          path: trabajo/pbf/es-cb/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-cm
+        if: hashFiles('trabajo/pbf/es-cm/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-cm
+          path: trabajo/pbf/es-cm/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-cl
+        if: hashFiles('trabajo/pbf/es-cl/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-cl
+          path: trabajo/pbf/es-cl/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-ct
+        if: hashFiles('trabajo/pbf/es-ct/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-ct
+          path: trabajo/pbf/es-ct/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-ex
+        if: hashFiles('trabajo/pbf/es-ex/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-ex
+          path: trabajo/pbf/es-ex/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-ga
+        if: hashFiles('trabajo/pbf/es-ga/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-ga
+          path: trabajo/pbf/es-ga/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-md
+        if: hashFiles('trabajo/pbf/es-md/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-md
+          path: trabajo/pbf/es-md/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-mc
+        if: hashFiles('trabajo/pbf/es-mc/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-mc
+          path: trabajo/pbf/es-mc/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-nc
+        if: hashFiles('trabajo/pbf/es-nc/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-nc
+          path: trabajo/pbf/es-nc/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-pv
+        if: hashFiles('trabajo/pbf/es-pv/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-pv
+          path: trabajo/pbf/es-pv/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-ri
+        if: hashFiles('trabajo/pbf/es-ri/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-ri
+          path: trabajo/pbf/es-ri/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-vc
+        if: hashFiles('trabajo/pbf/es-vc/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-vc
+          path: trabajo/pbf/es-vc/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-ce
+        if: hashFiles('trabajo/pbf/es-ce/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-ce
+          path: trabajo/pbf/es-ce/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Artefacto es-ml
+        if: hashFiles('trabajo/pbf/es-ml/region.osm.pbf') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-es-ml
+          path: trabajo/pbf/es-ml/
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -781,7 +987,7 @@ jobs:
   region:
     name: Region ${{ matrix.id }} - ${{ matrix.componente }}
     needs: [decidir, pbf]
-    # `pbf` puede fallar para alguna region (Geofabrik): el job baja el PBF por su cuenta como ultimo recurso.
+    # Si `pbf` falla para alguna region (p. ej. es-cn sin PBF de Canarias), solo fallan los jobs de esa region.
     if: ${{ !cancelled() && needs.decidir.result == 'success' && needs.decidir.outputs.hay_regiones == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -798,7 +1004,6 @@ jobs:
       # Sin GH_TOKEN en ningun paso de este job.
       REGION: ${{ matrix.id }}
       COMPONENTE: ${{ matrix.componente }}
-      GEOFABRIK_REGION: ${{ matrix.geofabrik }}
       BBOX_REGION: ${{ matrix.bbox }}
       XMX: ${{ matrix.xmx }}
     steps:
@@ -814,19 +1019,18 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      # PBF recortado de spain-latest por el job `pbf` (una sola descarga). Sin artefacto no se va a Geofabrik por cuenta propia.
       - name: PBF de la region (artefacto del job pbf)
-        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pbf-${{ matrix.id }}
           path: trabajo
 
-      # Verifica el del artefacto; si falta (el job `pbf` fallo) lo baja con reintentos.
-      - name: PBF de Geofabrik de la region
+      - name: Verificar el PBF de la region
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          bash scripts/pbf.sh trabajo
+          PBF_SOLO_VERIFICAR=1 bash scripts/pbf.sh trabajo
           ls -l trabajo/region.osm.pbf
 
       - name: Herramientas pyosmium (datos)
@@ -1005,7 +1209,6 @@ jobs:
     env:
       # Sin GH_TOKEN en ningun paso de este job.
       REGION: ${{ matrix.id }}
-      GEOFABRIK_REGION: ${{ matrix.geofabrik }}
       BBOX_REGION: ${{ matrix.bbox }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1015,19 +1218,18 @@ jobs:
         with:
           python-version: '3.12'
 
+      # PBF recortado de spain-latest por el job `pbf` (una sola descarga). Sin artefacto no se va a Geofabrik por cuenta propia.
       - name: PBF de la region (artefacto del job pbf)
-        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pbf-${{ matrix.id }}
           path: trabajo
 
-      # Verifica el del artefacto; si falta (el job `pbf` fallo) lo baja con reintentos.
-      - name: PBF de Geofabrik de la region
+      - name: Verificar el PBF de la region
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          bash scripts/pbf.sh trabajo
+          PBF_SOLO_VERIFICAR=1 bash scripts/pbf.sh trabajo
           ls -l trabajo/region.osm.pbf
 
       - name: Herramientas (pyosmium, pmtiles, GDAL, tippecanoe)
@@ -1089,7 +1291,6 @@ jobs:
       matrix: ${{ fromJSON(needs.decidir.outputs.matriz_unir) }}
     env:
       REGION: ${{ matrix.id }}
-      GEOFABRIK_REGION: ${{ matrix.geofabrik }}
       BBOX_REGION: ${{ matrix.bbox }}
       PARTES: ${{ matrix.partes }}
     steps:
@@ -1119,19 +1320,18 @@ jobs:
             exit 1
           fi
 
+      # PBF recortado de spain-latest por el job `pbf` (una sola descarga). Sin artefacto no se va a Geofabrik por cuenta propia.
       - name: PBF de la region (artefacto del job pbf)
-        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pbf-${{ matrix.id }}
           path: trabajo
 
-      # Verifica el del artefacto; si falta (el job `pbf` fallo) lo baja con reintentos.
-      - name: PBF de Geofabrik de la region
+      - name: Verificar el PBF de la region
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          bash scripts/pbf.sh trabajo
+          PBF_SOLO_VERIFICAR=1 bash scripts/pbf.sh trabajo
           ls -l trabajo/region.osm.pbf
 
       - name: Herramientas (pyosmium, pmtiles, GDAL, tippecanoe)
