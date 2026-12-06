@@ -442,20 +442,23 @@ def _crear_handlers():
     import osmium  # noqa: PLC0415  (import diferido: las pruebas no lo necesitan)
 
     class Limites(osmium.SimpleHandler):
-        """Municipios: areas con boundary=administrative y admin_level=8."""
+        """Municipios: areas con boundary=administrative y admin_level=8. Ceuta y Melilla (ciudades autonomas) no traen
+        admin_level=8 en OSM: si no hay ninguno, `elegir_municipios` usa su admin_level=4 (la ciudad es el municipio)."""
 
         def __init__(self):
             super().__init__()
             self.por_nombre: dict[str, Municipio] = {}
+            self.por_nombre_ciudad: dict[str, Municipio] = {}
 
         def area(self, a):
             etiquetas = a.tags
-            if etiquetas.get("boundary") != "administrative" or etiquetas.get("admin_level") != "8":
+            if etiquetas.get("boundary") != "administrative" or etiquetas.get("admin_level") not in ("8", "4"):
                 return
             nombre = limpio(etiquetas.get("name"))
             if not nombre:
                 return
-            municipio = self.por_nombre.setdefault(nombre, Municipio(nombre))
+            destino = self.por_nombre if etiquetas.get("admin_level") == "8" else self.por_nombre_ciudad
+            municipio = destino.setdefault(nombre, Municipio(nombre))
             for exterior in a.outer_rings():
                 anillo = [(n.lon, n.lat) for n in exterior]
                 huecos = [[(n.lon, n.lat) for n in interior] for interior in a.inner_rings(exterior)]
@@ -531,15 +534,22 @@ def _crear_handlers():
     return Limites, Lugares
 
 
+def elegir_municipios(por_nombre: dict, por_nombre_ciudad: dict) -> list:
+    """Municipios (admin_level=8) ordenados por nombre; si el PBF no trae ninguno, las ciudades autonomas (admin_level=4:
+    Ceuta, Melilla), que son su propio municipio."""
+    elegidos = por_nombre or por_nombre_ciudad
+    return sorted(elegidos.values(), key=lambda m: m.nombre)
+
+
 def generar(entrada: str, salida: str, limites_pbf: str | None = None, vacias=PALABRAS_VACIAS) -> int:
     """Lee los PBF y escribe el SQLite. Devuelve 0 si todo va bien."""
     Limites, Lugares = _crear_handlers()
     limites = Limites()
     limites.apply_file(limites_pbf or entrada, locations=True)
-    municipios = sorted(limites.por_nombre.values(), key=lambda m: m.nombre)
+    municipios = elegir_municipios(limites.por_nombre, limites.por_nombre_ciudad)
     print(f"municipios: {len(municipios)}")
     if not municipios:
-        print("::error::No se ha podido construir ningun municipio (admin_level=8); revisa --limites", file=sys.stderr)
+        print("::error::No se ha podido construir ningun municipio (admin_level=8 o 4); revisa --limites", file=sys.stderr)
         return 1
 
     lugares = Lugares(municipios)
