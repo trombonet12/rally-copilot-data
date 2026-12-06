@@ -25,6 +25,9 @@ Uso:
   python -I scripts/regiones.py matriz --tipo relieve-partes --regiones todas # una entrada por parte de relieve de cada región
   python -I scripts/regiones.py matriz --tipo relieve-unir --regiones todas   # una entrada por región con relieve (une sus partes)
   python -I scripts/regiones.py matriz --tipo pbf --regiones todas           # una entrada por región: el PBF se baja UNA vez
+  python -I scripts/regiones.py ids --regiones es-ct --siempre es-ib            # es-ib,es-ct (orden del catálogo)
+  python -I scripts/regiones.py extractos --regiones todas --siempre es-ib --directorio trabajo/pbf --config e.json [--canarias sin]
+                                                                              # config de `osmium extract` (contornos)
   python -I scripts/regiones.py matriz --publicacion --regiones es-ib --previo regiones-previo.json  # nuevas + reutilizadas
   python -I scripts/regiones.py archivos --carpeta salida --region es-ib --salida fragmento-es-ib.json [--partir]
   python -I scripts/regiones.py indice --fragmentos carpeta --salida regiones.json [--base carpeta-con-relays.json]
@@ -631,6 +634,43 @@ def matriz_pbf(regiones: list[dict], url_base: str = "https://download.geofabrik
                         for r in sorted(regiones, key=lambda r: -_peso(r))]}
 
 
+def ids_con(cat: dict, texto: str | None, siempre: list[str] | None = None) -> list[str]:
+    """Ids de las regiones elegidas más `siempre` (p. ej. es-ib: el job de Mallorca recorta su PBF del de Baleares), en el
+    orden del catálogo y sin repetir."""
+    elegidas = {r["id"] for r in seleccionar(cat, texto)}
+    elegidas.update(region_de(cat, i)["id"] for i in (siempre or []))
+    return [r["id"] for r in cat["regiones"] if r["id"] in elegidas]
+
+
+def poligonos_de_contorno(region: dict) -> list:
+    """Contorno de la región como `multipolygon` de osmium/GeoJSON: [polígono][anillo][[lon, lat]], anillos cerrados.
+    Cada anillo del catálogo es el exterior de una isla o parte (los huecos se ignoran)."""
+    poligonos = []
+    for anillo in anillos_de_contorno(region.get("contorno", "")):
+        pts = [[lon, lat] for lat, lon in anillo]
+        if len(pts) < 3:
+            continue
+        if pts[0] != pts[-1]:
+            pts.append(list(pts[0]))
+        poligonos.append([pts])
+    if not poligonos:
+        raise ValueError(f"{region['id']}: sin contorno para recortar")
+    return poligonos
+
+
+def config_extractos(cat: dict, ids: list[str], directorio: str) -> dict:
+    """Configuración de `osmium extract --config`: un archivo `<id>/region.osm.pbf` por región, recortado con su contorno.
+    Un solo `osmium extract` lee spain-latest una vez y escribe todas las regiones a la vez."""
+    return {
+        "directory": directorio,
+        "extracts": [
+            {"output": f"{i}/region.osm.pbf", "output_format": "pbf", "description": region_de(cat, i)["nombre"],
+             "multipolygon": poligonos_de_contorno(region_de(cat, i))}
+            for i in ids
+        ],
+    }
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="orden", required=True)
@@ -642,6 +682,18 @@ def main() -> int:
     m.add_argument("--publicacion", action="store_true",
                    help="en vez de la matriz de generación, la de publicación (nuevas + reutilizadas de --previo)")
     m.add_argument("--previo", help="regiones.json de la release anterior (solo con --publicacion)")
+    d = sub.add_parser("ids", help="ids de las regiones elegidas (+ --siempre), separados por coma")
+    d.add_argument("--catalogo", default=CATALOGO_DEFECTO)
+    d.add_argument("--regiones", default="")
+    d.add_argument("--siempre", default="", help="ids que se añaden siempre (es-ib para Mallorca)")
+    e = sub.add_parser("extractos", help="config de `osmium extract` con el contorno de cada región (y sus carpetas de salida)")
+    e.add_argument("--catalogo", default=CATALOGO_DEFECTO)
+    e.add_argument("--regiones", default="")
+    e.add_argument("--siempre", default="")
+    e.add_argument("--canarias", choices=("con", "sin"), default="con",
+                   help="«sin»: es-cn no va en el recorte (Canarias no está en el spain-latest de Geofabrik; se baja aparte)")
+    e.add_argument("--directorio", required=True, help="carpeta de salida: <directorio>/<id>/region.osm.pbf")
+    e.add_argument("--config", required=True, help="dónde escribir el JSON de configuración")
     a = sub.add_parser("archivos", help="fragmento JSON con los archivos de una región (bytes, sha256, partes)")
     a.add_argument("--carpeta", required=True)
     a.add_argument("--region", required=True)
@@ -678,6 +730,21 @@ def main() -> int:
         else:
             salida = matriz(elegidas)
         print(json.dumps(salida, separators=(",", ":")))
+        return 0
+    if args.orden in ("ids", "extractos"):
+        cat = cargar_catalogo(args.catalogo)
+        siempre = [t for t in re.split(r"[,\s]+", args.siempre) if t]
+        ids = ids_con(cat, args.regiones, siempre)
+        if args.orden == "ids":
+            print(",".join(ids))
+            return 0
+        if args.canarias == "sin":
+            ids = [i for i in ids if i != "es-cn"]
+        config = config_extractos(cat, ids, args.directorio)
+        for i in ids:
+            os.makedirs(os.path.join(args.directorio, i), exist_ok=True)
+        _escribir_json(args.config, config)
+        print(f"{len(ids)} extractos: {','.join(ids)}")
         return 0
     if args.orden == "archivos":
         archivos = archivos_de_region(args.carpeta, args.region, args.partir)
