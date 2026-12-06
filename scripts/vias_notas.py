@@ -463,6 +463,7 @@ def _muestreador(vrt, altura_max_valida):
             estado["maxima"] = h
         return h
 
+    estado["ds"] = ds  # la banda no mantiene vivo el dataset: sin esta referencia GDAL lo cierra al salir
     return altura, estado
 
 
