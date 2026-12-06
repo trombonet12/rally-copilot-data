@@ -325,6 +325,17 @@ def leer_osm(ruta):
 # Fusión, validación y escritura
 # --------------------------------------------------------------------------------------------------------------------
 
+def sin_tramos_huerfanos(radares):
+    """Quita los tramos de velocidad media a los que el recorte por región dejó sin inicio o sin fin (el tramo cruza el
+    borde de la región: p. ej. osm-r16535058 en es-md). Los FIJO y las ZONA_MOVIL no se tocan."""
+    tipos: dict[str, set[str]] = {}
+    for r in radares:
+        if r["tipo"] in (TRAMO_INICIO, TRAMO_FIN):
+            tipos.setdefault(r["tramo"], set()).add(r["tipo"])
+    completos = {t for t, ts in tipos.items() if ts == {TRAMO_INICIO, TRAMO_FIN}}
+    return [r for r in radares if r["tipo"] not in (TRAMO_INICIO, TRAMO_FIN) or r["tramo"] in completos]
+
+
 def fusionar(dgt, osm):
     """DGT + OSM sin duplicados. Un punto de la DGT (cabina FIJO o ZONA_MOVIL) absorbe los FIJO de OSM a menos de
     UMBRAL_DGT_OSM_M (100 m) con rumbo compatible: queda con la posición, el tipo y el límite de la DGT (si lo tiene) y
@@ -446,7 +457,7 @@ def main() -> int:
     if args.pbf:
         osm = radares_osm(*leer_osm(args.pbf))
         if args.recortar or region:
-            osm = [r for r in osm if dentro(r["lat"], r["lon"])]
+            osm = sin_tramos_huerfanos([r for r in osm if dentro(r["lat"], r["lon"])])
     radares = fusionar(dgt, osm)
     errores = validar(radares, bbox, minimo_fijos)
     cuentas = {t: sum(1 for r in radares if r["tipo"] == t) for t in _ORDEN}
