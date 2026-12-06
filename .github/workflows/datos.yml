@@ -263,8 +263,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p trabajo/geofabrik
-          curl -fsSL --retry 3 -o trabajo/geofabrik/islas-baleares-latest.osm.pbf "$GEOFABRIK"
-          curl -fsSL --retry 3 -o trabajo/geofabrik/islas-baleares-latest.osm.pbf.md5 "${GEOFABRIK}.md5"
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/geofabrik/islas-baleares-latest.osm.pbf "$GEOFABRIK"
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/geofabrik/islas-baleares-latest.osm.pbf.md5 "${GEOFABRIK}.md5"
           (cd trabajo/geofabrik && md5sum -c islas-baleares-latest.osm.pbf.md5)
           osmium extract -b "$BBOX" --strategy=complete_ways --overwrite \
             -o trabajo/data/sources/mallorca.osm.pbf trabajo/geofabrik/islas-baleares-latest.osm.pbf
@@ -649,8 +649,8 @@ jobs:
           for url in https://download.geofabrik.de/europe/spain-latest.osm.pbf \
                      https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf; do
             f="trabajo/$(basename "$url")"
-            curl -fsSL --retry 3 -o "$f" "$url"
-            curl -fsSL --retry 3 -o "$f.md5" "$url.md5"
+            curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o "$f" "$url"
+            curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o "$f.md5" "$url.md5"
             echo "$(cut -d' ' -f1 "$f.md5")  $f" | md5sum -c -
           done
           osmium merge --overwrite -o trabajo/espana.osm.pbf trabajo/spain-latest.osm.pbf trabajo/canary-islands-latest.osm.pbf
@@ -758,8 +758,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          curl -fsSL --retry 3 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
-          curl -fsSL --retry 3 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
           # El .md5 de Geofabrik nombra el archivo original (<id>-latest.osm.pbf): se compara solo el hash.
           esperado="$(cut -d' ' -f1 trabajo/region.osm.pbf.md5)"
           echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
@@ -948,8 +948,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          curl -fsSL --retry 3 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
-          curl -fsSL --retry 3 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
           esperado="$(cut -d' ' -f1 trabajo/region.osm.pbf.md5)"
           echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
           ls -l trabajo/region.osm.pbf
@@ -1047,8 +1047,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          curl -fsSL --retry 3 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
-          curl -fsSL --retry 3 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
           esperado="$(cut -d' ' -f1 trabajo/region.osm.pbf.md5)"
           echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
 
