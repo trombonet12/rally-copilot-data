@@ -91,25 +91,60 @@ class CatalogoTest(unittest.TestCase):
         self.assertTrue(e["geofabrik"].startswith("https://download.geofabrik.de/europe/spain/islas-baleares/"))
         self.assertEqual(e["xmx"], "6g")
         self.assertEqual(len(e["bbox"].split(",")), 4)
-        self.assertEqual([x["componente"] for x in G.matriz(G.seleccionar(CAT, "es-ib"), relieve=True)["include"]][-1:],
-                         ["relieve"])
-        self.assertEqual(G.matriz(G.seleccionar(CAT, "es-ib"), relieve=True)["include"][-1]["dem_esperada"], "1300,1600")
         self.assertEqual(G.matriz([]), {"include": []})
 
-    def test_el_relieve_solo_va_si_se_pide_y_la_region_tiene_altura_verificada(self):
-        con = {(x["id"], x["componente"]) for x in G.matriz(CAT["regiones"], relieve=True)["include"]}
-        sin = {(x["id"], x["componente"]) for x in G.matriz(CAT["regiones"])["include"]}
-        self.assertIn(("es-ib", "relieve"), con)
-        self.assertNotIn(("es-ib", "relieve"), sin)
-        self.assertNotIn(("es-an", "relieve"), con)  # sin rango de altura verificado
-        self.assertIn(("es-cn", "relieve"), con)
-        self.assertEqual(len(sin), 19 * 3)
-        otras = {x["id"]: x for x in G.matriz(CAT["regiones"])["include"]}
+    def test_la_matriz_de_generacion_lleva_las_19_regiones_sin_relieve_y_las_grandes_primero(self):
+        todas = G.matriz(CAT["regiones"])["include"]
+        self.assertEqual(len(todas), 19 * 3)
+        self.assertEqual({x["componente"] for x in todas}, {"mapa", "valhalla", "datos"})  # el relieve va en sus propios jobs
+        ids = list(dict.fromkeys(x["id"] for x in todas))
+        self.assertEqual(sorted(ids), sorted(r["id"] for r in CAT["regiones"]))
+        pesos = [G._peso(G.region_de(CAT, i)) for i in ids]
+        self.assertEqual(pesos, sorted(pesos, reverse=True))
+        self.assertIn(ids[0], ("es-cl", "es-an", "es-cm"))
+        otras = {x["id"]: x for x in todas}
         self.assertTrue(otras["es-cn"]["geofabrik"].startswith("https://download.geofabrik.de/africa/canary-islands/"))
         self.assertEqual(otras["es-an"]["xmx"], "10g")
 
+    def test_las_19_regiones_generan_relieve_con_rango_de_altura(self):
+        for r in CAT["regiones"]:
+            self.assertTrue(G._con_relieve(r), r["id"])
+            alt = r["altura"]
+            self.assertLess(alt["dem"][0], alt["dem"][1], r["id"])
+            self.assertLess(alt["vias"][0], alt["vias"][1], r["id"])
+            self.assertGreater(alt["max_valida"], alt["dem"][1], r["id"])  # no corta la cumbre
+            self.assertLessEqual(alt["vias"][1], alt["dem"][1], r["id"])  # ninguna vía por encima de la cumbre
+        sin = dict(G.region_de(CAT, "es-ib"), relieve=False)
+        self.assertFalse(G._con_relieve(sin))
+        self.assertFalse(G._con_relieve({k: v for k, v in sin.items() if k != "altura"}))
+
+    def test_matriz_de_relieve_por_partes_de_como_mucho_10_trozos(self):
+        import relieve_plan as P
+
+        partes = G.matriz_relieve(CAT["regiones"])["include"]
+        unir = {x["id"]: x for x in G.matriz_relieve_unir(CAT["regiones"])["include"]}
+        self.assertEqual(sorted(unir), sorted(r["id"] for r in CAT["regiones"]))
+        por_region = {}
+        for p in partes:
+            por_region.setdefault(p["id"], []).append(p)
+        for id_, ps in por_region.items():
+            self.assertEqual(sorted(p["parte"] for p in ps), list(range(1, len(ps) + 1)))
+            self.assertTrue(all(p["partes"] == len(ps) for p in ps))
+            self.assertEqual(unir[id_]["partes"], len(ps))
+            n = len(P.trozos_de_region(G.region_de(CAT, id_)))
+            self.assertEqual(len(ps), P.numero_de_partes(n))
+            self.assertTrue(all(len(P.parte_de(list(range(n)), k, len(ps))) <= P.TROZOS_POR_PARTE for k in range(1, len(ps) + 1)))
+        self.assertEqual(len(por_region["es-an"]), 4)
+        self.assertEqual(len(por_region["es-cl"]), 5)
+        self.assertEqual(len(partes), sum(len(v) for v in por_region.values()))
+        self.assertLess(max(len(partes), len(unir), 19 * 3), 256)  # límite de entradas de una matriz de GitHub
+        solo = G.matriz_relieve(G.seleccionar(CAT, "es-ib"))["include"]  # una sola región: solo sus partes
+        self.assertEqual({x["id"] for x in solo}, {"es-ib"})
+        self.assertEqual(solo[0]["dem_esperada"], "1300,1600")
+        self.assertEqual(G.matriz_relieve([]), {"include": []})
+
     def test_canarias_usa_la_cobertura_y_el_crs_del_mdt_de_regcan95(self):
-        por_id = {x["id"]: x for x in G.matriz(CAT["regiones"], relieve=True)["include"] if x["componente"] == "relieve"}
+        por_id = {x["id"]: x for x in G.matriz_relieve(CAT["regiones"])["include"]}
         self.assertEqual((por_id["es-cn"]["wcs_cobertura"], por_id["es-cn"]["epsg_mdt"]), ("Elevacion4083_5", "4083"))
         self.assertEqual(por_id["es-cn"]["dem_esperada"], "3600,3800")  # Teide (3713 m en el MDT05)
         self.assertEqual((por_id["es-ib"]["wcs_cobertura"], por_id["es-ib"]["epsg_mdt"]), ("Elevacion25830_5", "25830"))
@@ -277,22 +312,50 @@ class IndiceTest(unittest.TestCase):
         self.assertEqual(sorted(idx), ["base", "regiones", "v"])
         self.assertEqual(idx["v"], 1)
         self.assertEqual(idx["base"], {"archivos": []})
-        (r,) = idx["regiones"]
-        self.assertEqual(sorted(r), ["archivos", "bbox", "contorno", "id", "nombre"])
+        self.assertEqual(len(idx["regiones"]), 19)  # el índice lista TODAS las regiones del catálogo
+        r = next(x for x in idx["regiones"] if x["id"] == "es-ib")
+        self.assertEqual(sorted(r), ["archivos", "bbox", "contorno", "disponible", "id", "nombre"])
+        self.assertTrue(r["disponible"])
         self.assertEqual(r["nombre"], "Illes Balears")
         self.assertEqual(len(r["bbox"]), 4)
         self.assertEqual(sorted(r["archivos"][0]), ["bytes", "id", "nombre", "opcional", "sha256"])
         self.assertEqual(G.validar_indice(idx), [])
         json.dumps(idx)
 
-    def test_solo_salen_las_regiones_con_archivos_y_en_orden_del_catalogo(self):
+    def test_salen_todas_las_regiones_las_no_generadas_como_no_disponibles_y_en_orden_del_catalogo(self):
         with tempfile.TemporaryDirectory() as d:
             for r in ("es-ct", "es-ib"):
                 for id_dato, plantilla, opcional in G.DATOS:
                     if not opcional:
                         escribir(d, plantilla.format(r=r))
             idx = G.construir_indice(CAT, {r: G.archivos_de_region(d, r) for r in ("es-ct", "es-ib")})
-        self.assertEqual([r["id"] for r in idx["regiones"]], ["es-ib", "es-ct"])
+        self.assertEqual([r["id"] for r in idx["regiones"]], [r["id"] for r in CAT["regiones"]])
+        self.assertEqual({r["id"] for r in idx["regiones"] if r["disponible"]}, {"es-ib", "es-ct"})
+        for r in idx["regiones"]:
+            if not r["disponible"]:
+                self.assertEqual(r["archivos"], [])  # sin archivos, pero con nombre, bbox y contorno para pintarla «Pronto»
+                self.assertTrue(r["nombre"] and len(r["bbox"]) == 4 and r["contorno"])
+        self.assertEqual(G.validar_indice(idx), [])
+
+    def test_un_indice_sin_ninguna_region_generada_es_valido_y_lista_las_19(self):
+        idx = G.construir_indice(CAT, {})
+        self.assertEqual(len(idx["regiones"]), 19)
+        self.assertFalse(any(r["disponible"] for r in idx["regiones"]))
+        self.assertEqual(G.validar_indice(idx), [])
+
+    def test_validar_rechaza_no_disponible_con_archivos(self):
+        idx = G.construir_indice(CAT, {})
+        idx["regiones"][0]["archivos"] = [
+            {"id": "mapa", "nombre": "mapa-es-an.pmtiles", "bytes": 1, "sha256": "0" * 64, "opcional": False}]
+        self.assertTrue(any("no disponible pero con archivos" in e for e in G.validar_indice(idx)))
+        idx = G.construir_indice(CAT, {})
+        idx["regiones"][0]["disponible"] = "no"
+        self.assertTrue(any("booleano" in e for e in G.validar_indice(idx)))
+
+    def test_una_region_no_disponible_del_indice_previo_no_se_reutiliza(self):
+        previo = {"regiones": [{"id": "es-ib", "disponible": True}, {"id": "es-ct", "disponible": False}, {"id": "es-an"}]}
+        m = G.matriz_publicacion(CAT, G.seleccionar(CAT, "es-ib"), previo)
+        self.assertEqual(m["include"], [{"id": "es-an", "modo": "reutilizar"}, {"id": "es-ib", "modo": "nuevo"}])  # es-an: sin campo = true
 
     def test_validar_detecta_nombres_sin_region_y_faltas(self):
         malo = {"v": 1, "base": {"archivos": []}, "regiones": [{
@@ -320,7 +383,8 @@ class IndiceTest(unittest.TestCase):
                 sys.argv = antes
             with open(os.path.join(frag, "regiones.json"), encoding="utf-8") as f:
                 idx = json.load(f)
-        self.assertEqual([r["id"] for r in idx["regiones"]], ["es-ib"])
+        self.assertEqual([r["id"] for r in idx["regiones"]], [r["id"] for r in CAT["regiones"]])
+        self.assertEqual([r["id"] for r in idx["regiones"] if r["disponible"]], ["es-ib"])
         self.assertEqual([a["nombre"] for a in idx["base"]["archivos"]], ["relays.json"])
 
 

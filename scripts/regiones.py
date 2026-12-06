@@ -17,8 +17,13 @@ simplificado a ~100 m (Douglas-Peucker).
 Archivos de una región (`<dato>-<region>.<ext>`, ver DATOS): `mapa` y `vias` obligatorios; el resto, opcionales. Un archivo de
 más de 2 GiB se parte en `<nombre>.part1…N` (límite de GitHub: 2 GiB por asset).
 
+`regiones.json` lista TODAS las regiones del catálogo: las que no se han generado en la release llevan `"disponible": false` y
+`"archivos": []` (la app las pinta como «Pronto»); las demás, `"disponible": true` (si el campo falta, la app debe asumir true).
+
 Uso:
-  python -I scripts/regiones.py matriz --regiones es-ib,es-ct [--relieve]   # JSON {"include": [...]} (región x componente)
+  python -I scripts/regiones.py matriz --regiones es-ib,es-ct                 # JSON {"include": [...]} (región x componente)
+  python -I scripts/regiones.py matriz --tipo relieve-partes --regiones todas # una entrada por parte de relieve de cada región
+  python -I scripts/regiones.py matriz --tipo relieve-unir --regiones todas   # una entrada por región con relieve (une sus partes)
   python -I scripts/regiones.py matriz --publicacion --regiones es-ib --previo regiones-previo.json  # nuevas + reutilizadas
   python -I scripts/regiones.py archivos --carpeta salida --region es-ib --salida fragmento-es-ib.json [--partir]
   python -I scripts/regiones.py indice --fragmentos carpeta --salida regiones.json [--base carpeta-con-relays.json]
@@ -315,41 +320,100 @@ def seleccionar(cat: dict, texto: str | None) -> list[dict]:
     return [r for r in cat["regiones"] if r["id"] in pedidas]
 
 
-COMPONENTES = ("mapa", "valhalla", "datos")  # + "relieve" si se pide: cada uno es un job de la matriz (límite de 6 h por job)
+COMPONENTES = ("mapa", "valhalla", "datos")  # cada uno es un job de la matriz `region` (límite de 6 h por job)
 
 
-def matriz(regiones: list[dict], url_base: str = "https://download.geofabrik.de/", relieve: bool = False) -> dict:
-    """Matriz del workflow: una entrada por región y componente (mapa, valhalla, datos y, si se pide, relieve).
+def _peso(r: dict) -> float:
+    """Superficie aproximada del recuadro (grados² corregidos por la latitud): las regiones grandes van primero en la matriz."""
+    oeste, sur, este, norte = r["bbox"]
+    return (este - oeste) * (norte - sur) * math.cos(math.radians((sur + norte) / 2))
+
+
+def _con_relieve(r: dict) -> bool:
+    """¿Genera relieve? Solo con rango de altura verificado (`altura`) y sin `"relieve": false`."""
+    return bool(r.get("relieve", True)) and r.get("altura") is not None
+
+
+def _datos_mdt(r: dict) -> dict:
+    altura = r["altura"]  # rango de sanidad del DEM y de las vías (VERIFICAR por región antes de activar el relieve)
+    return {
+        "id": r["id"],
+        "geofabrik": "",  # se rellena por quien llama (depende de url_base)
+        "bbox": ",".join(f"{v:g}" for v in r["bbox"]),
+        "dem_esperada": f"{altura['dem'][0]},{altura['dem'][1]}",
+        "vias_min": altura["vias"][0],
+        "vias_max": altura["vias"][1],
+        "altura_max_valida": altura["max_valida"],
+        # MDT05 del IGN: la península y Baleares van en UTM 30 (ETRS89); Canarias, en REGCAN95 / UTM 28 (EPSG:4083)
+        "wcs_cobertura": r.get("mdt", {}).get("cobertura", "Elevacion25830_5"),
+        "epsg_mdt": str(r.get("mdt", {}).get("epsg", 25830)),
+    }
+
+
+def matriz(regiones: list[dict], url_base: str = "https://download.geofabrik.de/") -> dict:
+    """Matriz del workflow: una entrada por región y componente (mapa, valhalla, datos).
 
     Los componentes van en jobs distintos para que el más lento de una región grande no pase de 6 h ni de la RAM y
-    el disco del runner; el relieve solo se genera si la región tiene un rango de altura verificado (`altura`)."""
+    el disco del runner. El relieve va aparte (`matriz_relieve`, `matriz_relieve_unir`): por partes de trozos.
+    Las regiones grandes van primero (GitHub lanza las entradas en orden y así el último job no es el más largo)."""
     include = []
-    for r in regiones:
-        altura = r.get("altura")  # rango de sanidad del DEM y de las vías (VERIFICAR por región antes de activar el relieve)
-        con_relieve = relieve and bool(r.get("relieve", True)) and altura is not None
-        for componente in (*COMPONENTES, *(("relieve",) if con_relieve else ())):
+    for r in sorted(regiones, key=lambda r: -_peso(r)):
+        for componente in COMPONENTES:
             include.append({
                 "id": r["id"],
                 "componente": componente,
                 "geofabrik": url_base + r["geofabrik"],
                 "xmx": r.get("xmx", "6g"),
                 "bbox": ",".join(f"{v:g}" for v in r["bbox"]),
-                "dem_esperada": f"{altura['dem'][0]},{altura['dem'][1]}" if altura else "",
-                "vias_min": altura["vias"][0] if altura else 0,
-                "vias_max": altura["vias"][1] if altura else 0,
-                "altura_max_valida": altura["max_valida"] if altura else 0,
-                # MDT05 del IGN: la península y Baleares van en UTM 30 (ETRS89); Canarias, en REGCAN95 / UTM 28 (EPSG:4083)
-                "wcs_cobertura": r.get("mdt", {}).get("cobertura", "Elevacion25830_5"),
-                "epsg_mdt": str(r.get("mdt", {}).get("epsg", 25830)),
             })
+    return {"include": include}
+
+
+def trozos_por_region(regiones: list[dict]) -> dict[str, int]:
+    """Nº de trozos de relieve (z9 que cortan el contorno) de cada región con relieve."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python -I` no añade la carpeta del script
+    import relieve_plan
+
+    return {r["id"]: len(relieve_plan.trozos_de_region(r)) for r in regiones if _con_relieve(r)}
+
+
+def matriz_relieve(regiones: list[dict], url_base: str = "https://download.geofabrik.de/",
+                   trozos: dict[str, int] | None = None) -> dict:
+    """Partes de relieve: una entrada por parte (`parte` de `partes`, como mucho TROZOS_POR_PARTE trozos cada una) y región.
+
+    Cada parte es un job (MDT05 por WCS de sus trozos, teselas, curvas y perfil de altura parcial); `matriz_relieve_unir` las une."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import relieve_plan
+
+    n_trozos = trozos if trozos is not None else trozos_por_region(regiones)
+    include = []
+    for r in sorted((r for r in regiones if _con_relieve(r)), key=lambda r: -n_trozos[r["id"]]):
+        partes = relieve_plan.numero_de_partes(n_trozos[r["id"]])
+        for parte in range(1, partes + 1):
+            include.append({**_datos_mdt(r), "geofabrik": url_base + r["geofabrik"], "parte": parte, "partes": partes})
+    return {"include": include}
+
+
+def matriz_relieve_unir(regiones: list[dict], url_base: str = "https://download.geofabrik.de/",
+                        trozos: dict[str, int] | None = None) -> dict:
+    """Una entrada por región con relieve: el job que une sus partes (relieve, curvas y `vias-notas`)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import relieve_plan
+
+    n_trozos = trozos if trozos is not None else trozos_por_region(regiones)
+    include = []
+    for r in sorted((r for r in regiones if _con_relieve(r)), key=lambda r: -n_trozos[r["id"]]):
+        include.append({**_datos_mdt(r), "geofabrik": url_base + r["geofabrik"],
+                        "partes": relieve_plan.numero_de_partes(n_trozos[r["id"]])})
     return {"include": include}
 
 
 def matriz_publicacion(cat: dict, construidas: list[dict], previo: dict | None) -> dict:
     """Regiones que hay que subir a la release: las construidas (`nuevo`) y las que solo estaban en el índice de la
-    release anterior (`reutilizar`: se copian tal cual, verificando su sha256). Orden del catálogo."""
+    release anterior (`reutilizar`: se copian tal cual, verificando su sha256). Orden del catálogo. Una región que el
+    índice previo marcaba `"disponible": false` no tiene archivos que reutilizar."""
     nuevas = {r["id"] for r in construidas}
-    antes = {r["id"] for r in (previo or {}).get("regiones", [])}
+    antes = {r["id"] for r in (previo or {}).get("regiones", []) if r.get("disponible", True)}
     conocidas = {r["id"] for r in cat["regiones"]}
     include = []
     for r in cat["regiones"]:
@@ -502,13 +566,13 @@ def comparar_con_previo(archivos: list[dict], previo: dict, id_region: str) -> l
 
 
 def construir_indice(cat: dict, archivos_por_region: dict[str, list[dict]], base: list[dict] | None = None) -> dict:
-    """regiones.json: solo las regiones con archivos, en el orden del catálogo."""
+    """regiones.json: TODAS las regiones del catálogo, en su orden. Las que no tienen archivos en esta release llevan
+    `"disponible": false` y `"archivos": []` (la app las muestra como «Pronto»)."""
     regiones = []
     for r in cat["regiones"]:
-        if r["id"] not in archivos_por_region:
-            continue
+        archivos = archivos_por_region.get(r["id"])
         regiones.append({"id": r["id"], "nombre": r["nombre"], "bbox": r["bbox"], "contorno": r["contorno"],
-                         "archivos": archivos_por_region[r["id"]]})
+                         "disponible": archivos is not None, "archivos": archivos if archivos is not None else []})
     return {"v": ESQUEMA, "base": {"archivos": list(base or [])}, "regiones": regiones}
 
 
@@ -529,6 +593,12 @@ def validar_indice(indice: dict) -> list[str]:
         ids = [a["id"] for a in r["archivos"]]
         if len(ids) != len(set(ids)):
             errores.append(f"{r['id']}: ids de archivo repetidos")
+        if not isinstance(r.get("disponible", True), bool):
+            errores.append(f"{r['id']}: disponible no es booleano")
+        if not r.get("disponible", True):
+            if r["archivos"]:
+                errores.append(f"{r['id']}: no disponible pero con archivos")
+            continue
         if not {"mapa", "vias"} <= set(ids):
             errores.append(f"{r['id']}: faltan mapa o vias")
         for a in r["archivos"]:
@@ -559,7 +629,8 @@ def main() -> int:
     m = sub.add_parser("matriz", help="JSON de la matriz del workflow")
     m.add_argument("--catalogo", default=CATALOGO_DEFECTO)
     m.add_argument("--regiones", default="", help="ids separados por coma, «todas» o vacío")
-    m.add_argument("--relieve", action="store_true", help="añade el componente relieve (MDT05) a las regiones que lo admiten")
+    m.add_argument("--tipo", choices=("generacion", "relieve-partes", "relieve-unir"), default="generacion",
+                   help="generacion (mapa, valhalla, datos), relieve-partes (una entrada por parte de trozos) o relieve-unir")
     m.add_argument("--publicacion", action="store_true",
                    help="en vez de la matriz de generación, la de publicación (nuevas + reutilizadas de --previo)")
     m.add_argument("--previo", help="regiones.json de la release anterior (solo con --publicacion)")
@@ -590,8 +661,12 @@ def main() -> int:
                 with open(args.previo, encoding="utf-8") as f:
                     previo = json.load(f)
             salida = matriz_publicacion(cat, elegidas, previo)
+        elif args.tipo == "relieve-partes":
+            salida = matriz_relieve(elegidas)
+        elif args.tipo == "relieve-unir":
+            salida = matriz_relieve_unir(elegidas)
         else:
-            salida = matriz(elegidas, relieve=args.relieve)
+            salida = matriz(elegidas)
         print(json.dumps(salida, separators=(",", ":")))
         return 0
     if args.orden == "archivos":
