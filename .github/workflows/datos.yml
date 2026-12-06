@@ -413,13 +413,8 @@ jobs:
           git fetch -q --depth 1 origin "$PROTOMAPS_SHA"
           git checkout -q FETCH_HEAD
           cd tiles
-          # Maven Central responde 429 a los runners (run 47646912002, es-nc mapa): se reintenta con espera creciente.
-          for intento in 1 2 3 4; do
-            mvn -B -q package -DskipTests && break
-            [ "$intento" -lt 4 ] || exit 1
-            echo "::warning::mvn package fallo (intento ${intento} de 4): se reintenta"
-            sleep $((intento * 60))
-          done
+          # Maven Central responde 429 a los runners (runs 47646912002 y 47671158461): reintentos con espejo, ver el script.
+          bash "$GITHUB_WORKSPACE/scripts/mvn-package.sh"
           jars=("$PWD"/target/*-with-deps.jar)
           if [ "${#jars[@]}" -ne 1 ] || [ ! -f "${jars[0]}" ]; then
             echo "::error::No se encontro un unico *-with-deps.jar"
@@ -715,13 +710,8 @@ jobs:
           git fetch -q --depth 1 origin "$PROTOMAPS_SHA"
           git checkout -q FETCH_HEAD
           cd tiles
-          # Maven Central responde 429 a los runners (run 47646912002, es-nc mapa): se reintenta con espera creciente.
-          for intento in 1 2 3 4; do
-            mvn -B -q package -DskipTests && break
-            [ "$intento" -lt 4 ] || exit 1
-            echo "::warning::mvn package fallo (intento ${intento} de 4): se reintenta"
-            sleep $((intento * 60))
-          done
+          # Maven Central responde 429 a los runners (runs 47646912002 y 47671158461): reintentos con espejo, ver el script.
+          bash "$GITHUB_WORKSPACE/scripts/mvn-package.sh"
           jars=("$PWD"/target/*-with-deps.jar)
           if [ "${#jars[@]}" -ne 1 ] || [ ! -f "${jars[0]}" ]; then
             echo "::error::No se encontro un unico *-with-deps.jar"
@@ -753,7 +743,8 @@ jobs:
   # de GitHub («Couldn't connect to server», curl 7) aunque hubiera reintentos y max-parallel 2: run 47662986663 (es-ar, es-cl,
   # es-vc y el propio «Generar datos» de Mallorca). Las regiones elegidas mas es-ib (siempre); Canarias no va en el spain-latest
   # de Geofabrik: se baja aparte (60 MB) salvo que la descarga salga del espejo, que si la incluye. Si Canarias falla solo
-  # se queda sin artefacto es-cn. Un paso de subida por region (el catalogo fija 19; test_workflow.py vigila que esten todas).
+  # se queda sin artefacto es-cn. Si el recorte falla para una region, solo esa queda sin artefacto. Un paso de subida por
+  # region (el catalogo fija 19; test_workflow.py vigila que esten todas).
   # Sin token. Disco: ~1,5 GB de spain-latest + ~2 GB de recortes.
   pbf:
     name: PBF de las regiones
@@ -781,13 +772,23 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends osmium-tool
           osmium --version
+      # Disco: spain-latest (1,5 GB) + los recortes; se borran las herramientas preinstaladas que no se usan (~25 GB).
+      - name: Liberar disco del runner
+        run: |
+          set -euo pipefail
+          df -h / | cat
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / | cat
+      # Recorta por tandas de 4 regiones; si una region falla, solo ella se queda sin artefacto y el paso sale en rojo, pero
+      # los pasos de subida siguientes se ejecutan igualmente (`!cancelled()`) para lo que si salio.
       - name: Descargar spain-latest y recortar las regiones
         run: bash scripts/pbf-regiones.sh "$REGIONES_PBF" trabajo/pbf trabajo/descargas
       - name: Resumen
-        run: ls -l trabajo/pbf/*/region.osm.pbf
+        if: ${{ !cancelled() }}
+        run: ls -l trabajo/pbf/*/region.osm.pbf || true
 
       - name: Artefacto es-an
-        if: hashFiles('trabajo/pbf/es-an/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-an/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-an
@@ -797,7 +798,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-ar
-        if: hashFiles('trabajo/pbf/es-ar/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-ar/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-ar
@@ -807,7 +808,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-as
-        if: hashFiles('trabajo/pbf/es-as/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-as/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-as
@@ -817,7 +818,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-ib
-        if: hashFiles('trabajo/pbf/es-ib/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-ib/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-ib
@@ -827,7 +828,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-cn
-        if: hashFiles('trabajo/pbf/es-cn/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-cn/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-cn
@@ -837,7 +838,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-cb
-        if: hashFiles('trabajo/pbf/es-cb/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-cb/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-cb
@@ -847,7 +848,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-cm
-        if: hashFiles('trabajo/pbf/es-cm/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-cm/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-cm
@@ -857,7 +858,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-cl
-        if: hashFiles('trabajo/pbf/es-cl/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-cl/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-cl
@@ -867,7 +868,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-ct
-        if: hashFiles('trabajo/pbf/es-ct/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-ct/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-ct
@@ -877,7 +878,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-ex
-        if: hashFiles('trabajo/pbf/es-ex/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-ex/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-ex
@@ -887,7 +888,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-ga
-        if: hashFiles('trabajo/pbf/es-ga/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-ga/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-ga
@@ -897,7 +898,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-md
-        if: hashFiles('trabajo/pbf/es-md/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-md/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-md
@@ -907,7 +908,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-mc
-        if: hashFiles('trabajo/pbf/es-mc/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-mc/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-mc
@@ -917,7 +918,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-nc
-        if: hashFiles('trabajo/pbf/es-nc/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-nc/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-nc
@@ -927,7 +928,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-pv
-        if: hashFiles('trabajo/pbf/es-pv/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-pv/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-pv
@@ -937,7 +938,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-ri
-        if: hashFiles('trabajo/pbf/es-ri/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-ri/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-ri
@@ -947,7 +948,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-vc
-        if: hashFiles('trabajo/pbf/es-vc/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-vc/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-vc
@@ -957,7 +958,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-ce
-        if: hashFiles('trabajo/pbf/es-ce/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-ce/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-ce
@@ -967,7 +968,7 @@ jobs:
           compression-level: 0
 
       - name: Artefacto es-ml
-        if: hashFiles('trabajo/pbf/es-ml/region.osm.pbf') != ''
+        if: ${{ !cancelled() && hashFiles('trabajo/pbf/es-ml/region.osm.pbf') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pbf-es-ml
@@ -1161,13 +1162,8 @@ jobs:
           git fetch -q --depth 1 origin "$PROTOMAPS_SHA"
           git checkout -q FETCH_HEAD
           cd tiles
-          # Maven Central responde 429 a los runners (run 47646912002, es-nc mapa): se reintenta con espera creciente.
-          for intento in 1 2 3 4; do
-            mvn -B -q package -DskipTests && break
-            [ "$intento" -lt 4 ] || exit 1
-            echo "::warning::mvn package fallo (intento ${intento} de 4): se reintenta"
-            sleep $((intento * 60))
-          done
+          # Maven Central responde 429 a los runners (runs 47646912002 y 47671158461): reintentos con espejo, ver el script.
+          bash "$GITHUB_WORKSPACE/scripts/mvn-package.sh"
           jars=("$PWD"/target/*-with-deps.jar)
           if [ "${#jars[@]}" -ne 1 ] || [ ! -f "${jars[0]}" ]; then
             echo "::error::No se encontro un unico *-with-deps.jar"

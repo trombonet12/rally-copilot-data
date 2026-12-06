@@ -9,9 +9,12 @@
 #                 incluye Canarias). Cada una con su `.md5`.
 #   CANARIAS_URL  PBF de Canarias de Geofabrik (no esta en el spain-latest de Geofabrik; ~60 MB). Si la descarga falla, el
 #                 job sigue sin es-cn (el resto de regiones y Mallorca no dependen de el).
-# Un solo `osmium extract` con `--config` lee spain-latest una vez y escribe todas las regiones: `--strategy=smart` mantiene
-# completas las relaciones multipoligono que cruzan el borde y `-S complete-partial-relations=50` completa las que ya tienen
-# mas de la mitad de sus miembros dentro (la ciudad autonoma de Ceuta se recorta por el mar y su relacion quedaba sin lados).
+# `osmium extract --config` lee spain-latest una vez por tanda y escribe las regiones de la tanda (ver «Recorte por tandas»):
+# `--strategy=smart` mantiene completas las relaciones multipoligono que cruzan el borde y `-S complete-partial-relations=50`
+# completa las que ya tienen mas de la mitad de sus miembros dentro (la ciudad autonoma de Ceuta se recorta por el mar y su
+# relacion quedaba sin lados).
+#   PBF_TANDA (4), PBF_MINUTOS_TANDA (30), PBF_MINUTOS_REGION (20), PBF_MEM_KB (90 % de la RAM)  ajustes del recorte.
+# Sale con 1 si alguna region se queda sin PBF, pero las demas ya estan escritas (el workflow las sube igualmente).
 # Recorta con el contorno del catalogo (datos/regiones-es.json, ~100 m de tolerancia); una via que cruza el borde queda entera.
 set -euo pipefail
 
@@ -51,24 +54,75 @@ if [ "$canarias_aparte" = true ]; then
   fi
 fi
 
-python3 -I "$aqui/regiones.py" extractos --regiones "$regiones" --siempre es-ib --canarias "$canarias" \
-  --directorio "$salida" --config "$trabajo/extractos.json"
-osmium extract --config "$trabajo/extractos.json" --overwrite --strategy=smart -S complete-partial-relations=50 \
-  "$trabajo/espana/region.osm.pbf"
+# Recorte por tandas: un solo `osmium extract` con las 18 regiones a la vez dejo sin respuesta al runner (run 47675139770: «The
+# runner has received a shutdown signal» a los 27 s de empezar, sin una linea de error de osmium; con 2 regiones, run
+# 47671158461, tardo 35 s). Cada tanda (PBF_TANDA, 4 por defecto) lee spain-latest una vez; si una tanda falla (osmium, tiempo o
+# memoria) se repite region a region y solo las que fallen tambien quedan sin PBF (las demas siguen). El tope de memoria virtual
+# (PBF_MEM_KB, el 90 % de la RAM) hace que a osmium le falle un malloc (fallo limpio) en vez de agotar la maquina.
+tanda="${PBF_TANDA:-4}"
+minutos_tanda="${PBF_MINUTOS_TANDA:-30}"
+minutos_region="${PBF_MINUTOS_REGION:-20}"
+mem_kb="${PBF_MEM_KB:-$(awk '/^MemTotal:/ { printf "%d", $2 * 0.9 }' /proc/meminfo 2> /dev/null || true)}"
+
+lista=()
+for id in ${ids//,/ }; do
+  if [ "$id" = es-cn ] && [ "$canarias" != con ]; then continue; fi  # Canarias va aparte (o no va)
+  lista+=("$id")
+done
+
+extraer() { # <ids separados por coma> <minutos>: un `osmium extract` con esas regiones; 0 si ha ido bien
+  python3 -I "$aqui/regiones.py" extractos --regiones "$1" --siempre "" --canarias "$canarias" \
+    --directorio "$salida" --config "$trabajo/extractos.json" > /dev/null
+  (
+    if [ -n "$mem_kb" ]; then ulimit -v "$mem_kb" 2> /dev/null || true; fi
+    exec timeout "${2}m" osmium extract --config "$trabajo/extractos.json" --overwrite --strategy=smart \
+      -S complete-partial-relations=50 "$trabajo/espana/region.osm.pbf"
+  )
+}
+
+fallidas=()
+inicio=0
+while [ "$inicio" -lt "${#lista[@]}" ]; do
+  grupo=("${lista[@]:inicio:tanda}")
+  inicio=$((inicio + tanda))
+  csv="$(IFS=,; echo "${grupo[*]}")"
+  echo "Tanda: $csv"
+  if extraer "$csv" "$minutos_tanda"; then
+    continue
+  fi
+  echo "::warning::La tanda ${csv} fallo: se repite region a region"
+  for id in "${grupo[@]}"; do
+    rm -rf "${salida:?}/$id"
+    if [ "${#grupo[@]}" -gt 1 ] && extraer "$id" "$minutos_region"; then
+      continue
+    fi
+    [ "${#grupo[@]}" -gt 1 ] || echo "::warning::${id}: osmium extract fallo"
+    echo "::warning::${id}: sin PBF (osmium extract fallo); el resto de regiones sigue"
+    rm -rf "${salida:?}/$id"
+  done
+done
 rm -rf "$trabajo"
 
 # md5 propio de cada recorte y comprobacion de que no esta vacio; se escribe como `<md5>  region.osm.pbf` (lo que lee pbf.sh).
-fallos=0
-for carpeta in "$salida"/es-*/; do
-  id="$(basename "$carpeta")"
-  pbf="$carpeta/region.osm.pbf"
+for id in "${lista[@]}"; do
+  pbf="$salida/$id/region.osm.pbf"
   if [ ! -s "$pbf" ]; then
-    echo "::warning::${id}: sin PBF"
-    rm -rf "$carpeta"
+    fallidas+=("$id")
+    rm -rf "${salida:?}/$id"
     continue
   fi
-  (cd "$carpeta" && md5sum region.osm.pbf > region.osm.pbf.md5)
+  (cd "$salida/$id" && md5sum region.osm.pbf > region.osm.pbf.md5)
   echo "${id}: $(stat -c %s "$pbf") bytes"
 done
-test -s "$salida/es-ib/region.osm.pbf" || { echo "::error::Sin PBF de Baleares (Mallorca)"; fallos=1; }
-exit "$fallos"
+if [ -s "$salida/es-cn/region.osm.pbf" ] && [ ! -s "$salida/es-cn/region.osm.pbf.md5" ]; then
+  (cd "$salida/es-cn" && md5sum region.osm.pbf > region.osm.pbf.md5)
+  echo "es-cn: $(stat -c %s "$salida/es-cn/region.osm.pbf") bytes"
+fi
+
+if [ "${#fallidas[@]}" -gt 0 ]; then
+  echo "::error::Regiones sin PBF: ${fallidas[*]} (sus jobs de mapa, datos y relieve fallaran; las demas siguen y la release reutiliza la anterior)"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "Regiones sin PBF en esta ejecucion: **${fallidas[*]}**" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit 1
+fi
