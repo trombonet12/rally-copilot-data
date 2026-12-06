@@ -52,8 +52,10 @@ del repo de la app.
   y solo si se pide el relieve: `relieve-es-ib.pmtiles`, `curvas-es-ib.pmtiles` y `vias-notas-es-ib.tsv.gz`. Además se publica
   `rejilla-estado-es-ib.json` (estado de ids de la región; no va en el índice). Los formatos son los de Mallorca y las cabeceras
   siguen siendo `#vias-mallorca v1` y `#rejilla-mallorca v1` (es lo que lee la app).
-- **`regiones.json`**: `{"v":1,"base":{"archivos":[…]},"regiones":[{"id","nombre","bbox":[oeste,sur,este,norte],"contorno","archivos":[…]}]}`
-  con `archivos` = `{"id","nombre","bytes","sha256","opcional"}`. `contorno` = polylines de Google 1e5 (simplificado a ~100 m), uno
+- **`regiones.json`**: `{"v":1,"base":{"archivos":[…]},"regiones":[{"id","nombre","bbox":[oeste,sur,este,norte],"contorno","disponible","archivos":[…]}]}`
+  con `archivos` = `{"id","nombre","bytes","sha256","opcional"}`. **Lista siempre las 19 regiones del catálogo**: la que no se ha generado
+  en esa release (o falló) lleva `"disponible": false` y `"archivos": []` (con su nombre, bbox y contorno para pintarla «Pronto» en el mapa);
+  las demás, `"disponible": true`. Si el campo falta (índices antiguos), la app debe asumir `true`. `contorno` = polylines de Google 1e5 (simplificado a ~100 m), uno
   por isla o parte del territorio separados por `;`. Un archivo de ≥ 2 GiB se parte en `<nombre>.part1…N` y su entrada añade
   `partes: [{"nombre","bytes","sha256"}]` (con `bytes` y `sha256` del archivo entero). `base.archivos` lleva hoy solo `relays.json`
   (el pack `es-base` nacional aún no existe). Las apps nuevas leen `releases/latest/download/regiones.json` y bajan cada archivo de
@@ -70,10 +72,21 @@ del repo de la app.
   Estimado (sin medir): mapa 5–15 MB, Valhalla 100–180 MB. VERIFICAR en la primera ejecución: RAM de Planetiler con el PBF de 1,5 GB y el disco.
 - **Canarias**: usa el MDT05 en REGCAN95 / UTM 28N (`Elevacion4083_5`, EPSG:4083; cobertura y extensión comprobadas con el WCS; `mdt` en el
   catálogo). `relieve.sh` (`WCS_COBERTURA`, `EPSG_MDT`) y `vias_notas.py perfil` (lee el CRS del propio VRT) reproyectan solos. Teide: 3713 m en el MDT.
-- **Relieve de regiones grandes (preparado, sin cablear)**: `relieve.sh` hace un DEM único (inviable para Andalucía: miles de millones de píxeles).
-  `scripts/relieve_plan.py` calcula el plan por trozos (una tesela de z9 con su DEM de z13 de 8192² px = 256 MB; Andalucía = 54 trozos): WCS, warp,
-  teselas z9–z13 añadidas al MBTiles y curvas por trozo, y z7–z8 al final desde las de z9 (ver su cabecera). Falta cablearlo en `relieve.sh`
-  y probarlo con GDAL; hasta entonces solo las regiones con `altura` en el catálogo (es-ib, es-cn) generan relieve.
+- **Relieve de las 19 regiones, por trozos**: Mallorca (job `build`) sigue con `relieve.sh` completo (un DEM único). Una región grande no cabe así
+  (Andalucía = miles de millones de píxeles; el runner tiene 14 GB de disco y 6 h por job), así que `scripts/relieve_plan.py` parte cada región en
+  **trozos** (una tesela de z9 con su DEM de z13 de 8192² px = 256 MB; solo los que cortan su contorno: 313 en total, Andalucía 36, Castilla y León 46,
+  Ceuta y Melilla 1) y los reparte en **partes** de ≤ 10 trozos (≈ 80 min): job `relieve_parte` (matriz región × parte, `relieve.sh` con `MODO=parte`):
+  por trozo, MDT05 por WCS (bloques de 20 km recortados a la cobertura) → teselas Terrarium z9–z13 añadidas al MBTiles de la parte
+  (`scripts/relieve_trozos.py trozo`; guarda también la altura de z9 en coma flotante) → perfil de altura parcial de las vías
+  (`vias_notas.py perfil-parcial`, con el VRT de 5 m del trozo) → curvas de nivel (`gdal_contour` + tippecanoe) → se borra el trozo. Después, el job
+  `relieve_unir` (una entrada por región, `MODO=unir`) une las partes: z7 y z8 se promedian 2 × 2 desde las alturas de z9 (en coma flotante),
+  comprueba la altura máxima contra `altura.dem`, convierte a PMTiles, une las curvas (`tile-join`) y el perfil (`vias_notas.py perfil-unir`) y sube
+  `region-<id>-relieve`. Si falta una parte la unión falla y esa región se publica sin relieve (disponible, con aviso en rojo en la ejecución).
+  Límites conocidos: las curvas de dos trozos vecinos pueden quedar separadas ≤ 1 px del DEM (~7 m) en el borde; z7–z8 de una región cuentan como
+  mar (0 m) los trozos de comunidades vecinas que no toca (costura solo a poco zoom).
+  Rangos `altura` del catálogo (`dem`: altura máxima del DEM de los trozos, que pueden incluir cumbres de comunidades vecinas; `vias`: altura máxima de
+  sus vías; `max_valida`: por encima, el MDT es basura) para las 19; Ceuta (371 m) y Melilla (170 m) comprobados con el WCS; las cumbres
+  principales (Mulhacén 3477 m, Aneto 3403 m, Torre Cerredo 2647 m, Almanzor 2588 m, Peñalara 2427 m) también.
 - **Búsqueda**: `busqueda.py` parte los topónimos bilingües «A/B» en una fila por forma (`Donostia/San Sebastián`, `A Coruña/La Coruña`), añade
   `name:eu`, `name:gl` y, en lugares, `alt_name`, y no indexa signos sueltos como «/». Los artículos y preposiciones gallegos y vascos
   (`PALABRAS_VACIAS_REGIONALES`) solo se descartan con `--vacias-regionales`: la app debe descartar la misma lista (H44).
@@ -281,8 +294,18 @@ La app lee ese manifest y descarga las `url` de los archivos cuyo SHA-256 no coi
 - **Automático**: el día 1 de cada mes a las 03:00 UTC. Reutiliza el satélite (z16 y z17) de la última release.
 - **Regiones**: input `regiones` (ids separados por coma, `todas` o `ninguna`; por defecto `es-ib`), variable de repositorio `REGIONES` en las
   ejecuciones programadas (si no existe, `es-ib`). Activar una comunidad = añadir su id (la lista de las 19 está en `datos/regiones-es.json`).
-  Input `relieve_regiones` (por defecto no): MDT05, curvas y perfil de altura de las regiones con rango de altura verificado (`altura` en el catálogo;
-  hoy solo `es-ib`). Cada región se genera en una matriz de jobs (`mapa`, `valhalla`, `datos`, `relieve`), cada uno con su límite de 6 h.
+  Input `relieve_regiones` (por defecto no): MDT05, curvas y perfil de altura de las regiones elegidas, por partes de trozos (ver «Relieve de las 19
+  regiones»). Cada región se genera en una matriz de jobs (`mapa`, `valhalla`, `datos`; límite de 6 h cada uno, `max-parallel` 6) más sus partes de
+  relieve (`relieve_parte`, `max-parallel` 8) y su unión (`relieve_unir`, 4): con `build`, `base`, `satelite_z17` y `publicar` nunca pasan de 20 jobs a la vez.
+- **Lanzar todas las regiones con relieve**: `gh workflow run datos.yml -f regiones=todas -f relieve_regiones=true -f base=true` (`base=false` reutiliza el
+  pack base de la última release). Estimado (sin medir; VERIFICAR el tiempo por trozo en la primera ejecución): ≈ 8 min de runner por trozo → 313 trozos
+  ≈ 42 h, más ≈ 4 h de preparación de las 38 partes y ≈ 8 h de las uniones; mapa, Valhalla y datos de las 19 regiones ≈ 12–16 h; en total **≈ 70 h de
+  runner (rango 55–90 h)**, unas **9 h de reloj** por los topes de paralelismo (el relieve manda: 38 partes de ≈ 70 min entre 8, y la unión espera a todas).
+  En un repositorio público los runners estándar son gratis. Los assets nuevos suman ≈ 10–14 GB por release (relieve ≈ 14 KB/km², curvas ≈ 5 KB/km²;
+  Andalucía ≈ 1,2–1,5 GB de relieve: si un archivo pasa de 2 GiB, `publicar_region` lo parte en `.part1…N`).
+- **Si una región falla** no se tumba la release: `publicar_region` solo sube las que tienen mapa y vías (o las de la release anterior, verificadas) y las
+  demás quedan `"disponible": false` en `regiones.json`; el job `cerrar` lo avisa. Para repetir solo las que faltan: `-f regiones=es-an,es-cl`
+  (las demás se copian de la release anterior).
 - **Manual**: pestaña *Actions* → *Datos Mallorca y regiones* → *Run workflow*. La casilla `satelite` fuerza a descargar de nuevo
   las teselas PNOA z16 y z17 (lento: decenas de miles de peticiones al IGN) y se activa sola, para cada una, si la última
   release no la trae. Para generar el z17 por primera vez basta lanzarlo con la casilla sin marcar: el z16 se reutiliza.
@@ -316,15 +339,16 @@ fijadas por SHA y las actualiza Dependabot cada mes.
 - `scripts/radares.py`: radares fijos, de tramo y zonas móviles (DGT + OSM) a `radares-mallorca.tsv`; `datos/cinemometros-mallorca.tsv` es el extracto curado del informe de la DGT y `scripts/fixtures/` un recorte real del XML para las pruebas.
 - `scripts/pk.py`: hitos kilometricos de OSM a `pk-mallorca.tsv`.
 - `scripts/rejilla.py`: rejilla de tramos compartidos (`rejilla-mallorca.tsv.gz` y `rejilla-estado.json`) a partir de las vias, los hitos y los `place` del PBF.
-- `scripts/vias_notas.py`: etiquetas de OSM y perfil de altura de las vías (`vias-notas-mallorca.tsv.gz`).
+- `scripts/vias_notas.py`: etiquetas de OSM y perfil de altura de las vías (`vias-notas-mallorca.tsv.gz`; por trozos: `perfil-parcial` y `perfil-unir`).
 - `scripts/busqueda.py`: genera el índice de búsqueda SQLite (`busqueda-mallorca.sqlite`: `lugares` + `palabras`).
-- `scripts/relieve.sh`: MDT05 por WCS -> `relieve-mallorca.pmtiles` y `curvas-mallorca.pmtiles` (GDAL, tippecanoe).
+- `scripts/relieve.sh`: MDT05 por WCS -> `relieve-mallorca.pmtiles` y `curvas-mallorca.pmtiles` (GDAL, tippecanoe); `MODO=parte` / `MODO=unir` para las regiones.
 - `scripts/satelite.py`: descarga las teselas PNOA entre `--zmin` (0 por defecto) y `--zmax` a un MBTiles (reanudable; anota las teselas de mar en la tabla `sin_cobertura` para no repetirlas).
 - `scripts/estilo.mjs`: genera estilos (con relieve, curvas y placas), sprites y fuentes (dependencia npm en `estilo/`).
 - `scripts/valhalla.sh`: genera `valhalla-mallorca.tar` con la imagen Docker oficial de Valhalla.
 - `scripts/voz.py`: baja el paquete de la voz Sharvard de sherpa-onnx, verifica su SHA-256 y publica solo `voz-sharvard.onnx` y `voz-sharvard-tokens.txt`.
 - `scripts/regiones.py`: catálogo de regiones (`datos/regiones-es.json`), contornos, matrices del workflow, `regiones.json` (sha256, partes de ≥ 2 GiB) y validación de `relays.json`.
-- `scripts/relieve_plan.py`: plan de trozos para el relieve de regiones grandes (aún sin cablear en `relieve.sh`).
+- `scripts/relieve_plan.py`: plan de trozos del relieve de una región (los que cortan su contorno) y su reparto en partes (solo librería estándar).
+- `scripts/relieve_trozos.py`: teselas Terrarium de un trozo y unión de las partes con z7–z8 (GDAL y numpy; el Python de `relieve.sh`).
 - `scripts/contornos.py`: rellena `bbox` y `contorno` del catálogo con los límites de OSM (herramienta de una sola vez; usa Nominatim).
 - `datos/regiones-es.json`, `datos/relays.json`: catálogo de regiones y relays de Nostr (estáticos, versionados).
 - `scripts/manifest.py`: escribe `manifest.json` y, si hay archivos separados (z17), `manifest-extra.json` (los opcionales ausentes se omiten).
