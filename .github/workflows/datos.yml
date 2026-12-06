@@ -19,14 +19,14 @@ name: Datos Mallorca y regiones
 # Regiones (H43, contrato en docs/investigacion/espana.md del repo de la app): ademas de Mallorca, el pipeline genera los
 # datos por comunidad autonoma (`mapa-es-ib.pmtiles`, `vias-es-ib.tsv.gz`...) y publica `regiones.json` junto al
 # `manifest.json` de siempre (que no cambia). Jobs nuevos:
-#   pbf             (contents: read) -> baja el PBF de Geofabrik de cada region UNA vez (max-parallel 3, reintentos largos en
+#   pbf             (contents: read) -> baja el PBF de Geofabrik de cada region UNA vez (max-parallel 2, reintentos largos en
 #                                       scripts/pbf.sh) y lo comparte como artefacto `pbf-<id>` con region, relieve_parte y
 #                                       relieve_unir (que lo verifican y, si falta, lo bajan ellos).
 #   region          (contents: read) -> matriz region x componente (mapa, valhalla, datos); cada componente en su job para
 #                                       no pasar de 6 h ni de la RAM/disco del runner. Sin token. max-parallel 6.
 #   relieve_parte   (contents: read) -> relieve, curvas y perfil de altura parcial de una PARTE de los trozos de una region
 #                                       (como mucho 10 trozos de z9, ~80 min; scripts/relieve_plan.py). Solo con `relieve_regiones`.
-#                                       max-parallel 8 (con region 6 y build, base, satelite y publicar: <= 20 jobs a la vez).
+#                                       max-parallel 6 (con region 6 y build, base, satelite y publicar: <= 20 jobs a la vez).
 #   relieve_unir    (contents: read) -> une las partes de una region (z7-z8, pmtiles, curvas, vias-notas) y sube
 #                                       `region-<id>-relieve`. Si falta una parte, falla y esa region sale sin relieve.
 #   publicar_region (contents: write) -> sube a la release (en borrador) los archivos de una region: los recien generados
@@ -403,7 +403,13 @@ jobs:
           git fetch -q --depth 1 origin "$PROTOMAPS_SHA"
           git checkout -q FETCH_HEAD
           cd tiles
-          mvn -B -q package -DskipTests
+          # Maven Central responde 429 a los runners (run 47646912002, es-nc mapa): se reintenta con espera creciente.
+          for intento in 1 2 3 4; do
+            mvn -B -q package -DskipTests && break
+            [ "$intento" -lt 4 ] || exit 1
+            echo "::warning::mvn package fallo (intento ${intento} de 4): se reintenta"
+            sleep $((intento * 60))
+          done
           jars=("$PWD"/target/*-with-deps.jar)
           if [ "${#jars[@]}" -ne 1 ] || [ ! -f "${jars[0]}" ]; then
             echo "::error::No se encontro un unico *-with-deps.jar"
@@ -657,12 +663,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p salida trabajo/data/sources
+          # scripts/pbf.sh: reintentos largos y verificacion del .md5 (run 47646912002: curl 7 «Couldn't connect to server»).
           for url in https://download.geofabrik.de/europe/spain-latest.osm.pbf \
                      https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf; do
-            f="trabajo/$(basename "$url")"
-            curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o "$f" "$url"
-            curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o "$f.md5" "$url.md5"
-            echo "$(cut -d' ' -f1 "$f.md5")  $f" | md5sum -c -
+            GEOFABRIK_REGION="$url" bash scripts/pbf.sh "trabajo/dl"
+            mv trabajo/dl/region.osm.pbf "trabajo/$(basename "$url")"
+            rm -rf trabajo/dl
           done
           osmium merge --overwrite -o trabajo/espana.osm.pbf trabajo/spain-latest.osm.pbf trabajo/canary-islands-latest.osm.pbf
           rm -f trabajo/spain-latest.osm.pbf trabajo/canary-islands-latest.osm.pbf
@@ -697,7 +703,13 @@ jobs:
           git fetch -q --depth 1 origin "$PROTOMAPS_SHA"
           git checkout -q FETCH_HEAD
           cd tiles
-          mvn -B -q package -DskipTests
+          # Maven Central responde 429 a los runners (run 47646912002, es-nc mapa): se reintenta con espera creciente.
+          for intento in 1 2 3 4; do
+            mvn -B -q package -DskipTests && break
+            [ "$intento" -lt 4 ] || exit 1
+            echo "::warning::mvn package fallo (intento ${intento} de 4): se reintenta"
+            sleep $((intento * 60))
+          done
           jars=("$PWD"/target/*-with-deps.jar)
           if [ "${#jars[@]}" -ne 1 ] || [ ! -f "${jars[0]}" ]; then
             echo "::error::No se encontro un unico *-with-deps.jar"
@@ -739,7 +751,7 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix: ${{ fromJSON(needs.decidir.outputs.matriz_pbf) }}
     env:
       GEOFABRIK_REGION: ${{ matrix.geofabrik }}
@@ -912,7 +924,7 @@ jobs:
         run: |
           set -euo pipefail
           python -I scripts/busqueda.py trabajo/region.osm.pbf "salida/busqueda-${REGION}.sqlite" \
-            --limites trabajo/limites.osm.pbf
+            --limites trabajo/limites.osm.pbf --region "$REGION"
 
       # ---- valhalla -------------------------------------------------------------------------------------------------
       - name: Valhalla (teselas de enrutado)
@@ -945,7 +957,13 @@ jobs:
           git fetch -q --depth 1 origin "$PROTOMAPS_SHA"
           git checkout -q FETCH_HEAD
           cd tiles
-          mvn -B -q package -DskipTests
+          # Maven Central responde 429 a los runners (run 47646912002, es-nc mapa): se reintenta con espera creciente.
+          for intento in 1 2 3 4; do
+            mvn -B -q package -DskipTests && break
+            [ "$intento" -lt 4 ] || exit 1
+            echo "::warning::mvn package fallo (intento ${intento} de 4): se reintenta"
+            sleep $((intento * 60))
+          done
           jars=("$PWD"/target/*-with-deps.jar)
           if [ "${#jars[@]}" -ne 1 ] || [ ! -f "${jars[0]}" ]; then
             echo "::error::No se encontro un unico *-with-deps.jar"
@@ -982,7 +1000,7 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 6
       matrix: ${{ fromJSON(needs.decidir.outputs.matriz_relieve) }}
     env:
       # Sin GH_TOKEN en ningun paso de este job.
