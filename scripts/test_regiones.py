@@ -118,6 +118,15 @@ class CatalogoTest(unittest.TestCase):
         self.assertFalse(G._con_relieve(sin))
         self.assertFalse(G._con_relieve({k: v for k, v in sin.items() if k != "altura"}))
 
+    def test_matriz_pbf_una_entrada_por_region_sin_repetir(self):
+        m = G.matriz_pbf(CAT["regiones"])["include"]
+        ids = [x["id"] for x in m]
+        self.assertEqual(sorted(ids), sorted(r["id"] for r in CAT["regiones"]))
+        self.assertEqual(len(ids), len(set(ids)))
+        for x in m:
+            self.assertEqual(x["geofabrik"], "https://download.geofabrik.de/" + G.region_de(CAT, x["id"])["geofabrik"])
+            self.assertEqual(set(x), {"id", "geofabrik"})
+
     def test_matriz_de_relieve_por_partes_de_como_mucho_10_trozos(self):
         import relieve_plan as P
 

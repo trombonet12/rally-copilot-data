@@ -24,6 +24,7 @@ Uso:
   python -I scripts/regiones.py matriz --regiones es-ib,es-ct                 # JSON {"include": [...]} (región x componente)
   python -I scripts/regiones.py matriz --tipo relieve-partes --regiones todas # una entrada por parte de relieve de cada región
   python -I scripts/regiones.py matriz --tipo relieve-unir --regiones todas   # una entrada por región con relieve (une sus partes)
+  python -I scripts/regiones.py matriz --tipo pbf --regiones todas           # una entrada por región: el PBF se baja UNA vez
   python -I scripts/regiones.py matriz --publicacion --regiones es-ib --previo regiones-previo.json  # nuevas + reutilizadas
   python -I scripts/regiones.py archivos --carpeta salida --region es-ib --salida fragmento-es-ib.json [--partir]
   python -I scripts/regiones.py indice --fragmentos carpeta --salida regiones.json [--base carpeta-con-relays.json]
@@ -623,13 +624,20 @@ def _escribir_json(destino: str, contenido: dict) -> None:
         f.write("\n")
 
 
+def matriz_pbf(regiones: list[dict], url_base: str = "https://download.geofabrik.de/") -> dict:
+    """Una entrada por región: el job `pbf` baja su PBF de Geofabrik UNA sola vez y lo comparte como artefacto con los
+    jobs de mapa, valhalla, datos y relieve (antes cada uno lo bajaba por su cuenta y Geofabrik cortaba las conexiones)."""
+    return {"include": [{"id": r["id"], "geofabrik": url_base + r["geofabrik"]}
+                        for r in sorted(regiones, key=lambda r: -_peso(r))]}
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="orden", required=True)
     m = sub.add_parser("matriz", help="JSON de la matriz del workflow")
     m.add_argument("--catalogo", default=CATALOGO_DEFECTO)
     m.add_argument("--regiones", default="", help="ids separados por coma, «todas» o vacío")
-    m.add_argument("--tipo", choices=("generacion", "relieve-partes", "relieve-unir"), default="generacion",
+    m.add_argument("--tipo", choices=("generacion", "relieve-partes", "relieve-unir", "pbf"), default="generacion",
                    help="generacion (mapa, valhalla, datos), relieve-partes (una entrada por parte de trozos) o relieve-unir")
     m.add_argument("--publicacion", action="store_true",
                    help="en vez de la matriz de generación, la de publicación (nuevas + reutilizadas de --previo)")
@@ -665,6 +673,8 @@ def main() -> int:
             salida = matriz_relieve(elegidas)
         elif args.tipo == "relieve-unir":
             salida = matriz_relieve_unir(elegidas)
+        elif args.tipo == "pbf":
+            salida = matriz_pbf(elegidas)
         else:
             salida = matriz(elegidas)
         print(json.dumps(salida, separators=(",", ":")))

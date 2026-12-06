@@ -297,6 +297,9 @@ La app lee ese manifest y descarga las `url` de los archivos cuyo SHA-256 no coi
   Input `relieve_regiones` (por defecto no): MDT05, curvas y perfil de altura de las regiones elegidas, por partes de trozos (ver «Relieve de las 19
   regiones»). Cada región se genera en una matriz de jobs (`mapa`, `valhalla`, `datos`; límite de 6 h cada uno, `max-parallel` 6) más sus partes de
   relieve (`relieve_parte`, `max-parallel` 8) y su unión (`relieve_unir`, 4): con `build`, `base`, `satelite_z17` y `publicar` nunca pasan de 20 jobs a la vez.
+  El PBF de Geofabrik de cada región se baja una sola vez (job `pbf`, `max-parallel` 3, `scripts/pbf.sh` con reintentos largos) y se comparte como
+  artefacto `pbf-<id>`: Geofabrik corta las conexiones simultáneas desde las IP de GitHub («Couldn't connect to server», curl 7) y antes cada
+  job de la misma región lo bajaba por su cuenta (run 47639996042: 57 trabajos fallidos).
 - **Lanzar todas las regiones con relieve**: `gh workflow run datos.yml -f regiones=todas -f relieve_regiones=true -f base=true` (`base=false` reutiliza el
   pack base de la última release). Estimado (sin medir; VERIFICAR el tiempo por trozo en la primera ejecución): ≈ 8 min de runner por trozo → 313 trozos
   ≈ 42 h, más ≈ 4 h de preparación de las 38 partes y ≈ 8 h de las uniones; mapa, Valhalla y datos de las 19 regiones ≈ 12–16 h; en total **≈ 70 h de

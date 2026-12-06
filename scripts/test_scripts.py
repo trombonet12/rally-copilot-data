@@ -511,6 +511,15 @@ class NombreNormTest(unittest.TestCase):
             self.assertEqual(busqueda.nombre_norm(normal), normal)
 
 
+class ElegirMunicipiosTest(unittest.TestCase):
+    def test_usa_admin_level_8_y_solo_sin_ellos_la_ciudad_autonoma(self):
+        m8 = {"Palma": busqueda.Municipio("Palma"), "Alaro": busqueda.Municipio("Alaro")}
+        ciudad = {"Ceuta": busqueda.Municipio("Ceuta")}
+        self.assertEqual([m.nombre for m in busqueda.elegir_municipios(m8, ciudad)], ["Alaro", "Palma"])
+        self.assertEqual([m.nombre for m in busqueda.elegir_municipios({}, ciudad)], ["Ceuta"])
+        self.assertEqual(busqueda.elegir_municipios({}, {}), [])
+
+
 class GeometriaBusquedaTest(unittest.TestCase):
     def test_punto_medio_por_longitud(self):
         # Tramos de 1 y 3 milesimas de grado: la mitad (2) cae en el segundo tramo.
@@ -1163,6 +1172,17 @@ class RadaresFusionTest(unittest.TestCase):
                punto("e", 39.5, 2.51, rumbo=90)]  # a 850 m
         salida = radares.fusionar([], osm)
         self.assertEqual([f["id"] for f in salida], ["a", "c", "e"])
+
+
+class RadaresTramosHuerfanosTest(unittest.TestCase):
+    def test_quita_el_tramo_al_que_el_recorte_dejo_sin_pareja_y_respeta_el_resto(self):
+        completo = [punto("a-ini", 39.5, 2.5, tipo=radares.TRAMO_INICIO, tramo="a"),
+                    punto("a-fin", 39.5, 2.6, tipo=radares.TRAMO_FIN, tramo="a")]
+        cortado = [punto("b-ini", 39.6, 2.5, tipo=radares.TRAMO_INICIO, tramo="b")]
+        otros = [punto("f1", 39.5, 2.6), punto("z", 39.5, 2.5, tipo=radares.ZONA_MOVIL, tramo="z")]
+        res = radares.sin_tramos_huerfanos(completo + cortado + otros)
+        self.assertEqual([r["id"] for r in res], ["a-ini", "a-fin", "f1", "z"])
+        self.assertEqual(radares.validar(res, minimo_fijos=1), [])
 
 
 class RadaresValidacionYFormatoTest(unittest.TestCase):

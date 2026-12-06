@@ -19,6 +19,9 @@ name: Datos Mallorca y regiones
 # Regiones (H43, contrato en docs/investigacion/espana.md del repo de la app): ademas de Mallorca, el pipeline genera los
 # datos por comunidad autonoma (`mapa-es-ib.pmtiles`, `vias-es-ib.tsv.gz`...) y publica `regiones.json` junto al
 # `manifest.json` de siempre (que no cambia). Jobs nuevos:
+#   pbf             (contents: read) -> baja el PBF de Geofabrik de cada region UNA vez (max-parallel 3, reintentos largos en
+#                                       scripts/pbf.sh) y lo comparte como artefacto `pbf-<id>` con region, relieve_parte y
+#                                       relieve_unir (que lo verifican y, si falta, lo bajan ellos).
 #   region          (contents: read) -> matriz region x componente (mapa, valhalla, datos); cada componente en su job para
 #                                       no pasar de 6 h ni de la RAM/disco del runner. Sin token. max-parallel 6.
 #   relieve_parte   (contents: read) -> relieve, curvas y perfil de altura parcial de una PARTE de los trozos de una region
@@ -110,6 +113,8 @@ jobs:
       matriz_relieve: ${{ steps.reg.outputs.matriz_relieve }}
       hay_relieve: ${{ steps.reg.outputs.hay_relieve }}
       matriz_unir: ${{ steps.reg.outputs.matriz_unir }}
+      matriz_pbf: ${{ steps.reg.outputs.matriz_pbf }}
+      hay_pbf: ${{ steps.reg.outputs.hay_pbf }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,6 +190,10 @@ jobs:
           fi
           hay_regiones=false
           if [ "$matriz" != '{"include":[]}' ]; then hay_regiones=true; fi
+          # PBF de Geofabrik de cada region: se baja una vez (job `pbf`) y se comparte; mapa, valhalla, datos y relieve lo reciben.
+          matriz_pbf="$(python3 -I scripts/regiones.py matriz --tipo pbf --regiones "$regiones")"
+          hay_pbf=false
+          if [ "$matriz_pbf" != '{"include":[]}' ]; then hay_pbf=true; fi
           hay_relieve=false
           if [ "$matriz_relieve" != '{"include":[]}' ]; then hay_relieve=true; fi
           hay_publicar=false
@@ -200,6 +209,8 @@ jobs:
             echo "matriz_relieve=$matriz_relieve"
             echo "hay_relieve=$hay_relieve"
             echo "matriz_unir=$matriz_unir"
+            echo "matriz_pbf=$matriz_pbf"
+            echo "hay_pbf=$hay_pbf"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -711,6 +722,42 @@ jobs:
           retention-days: 2
           compression-level: 0
 
+  # PBF de Geofabrik de cada region, bajado UNA vez y compartido como artefacto `pbf-<id>` con los jobs `region` (mapa,
+  # valhalla, datos), `relieve_parte` y `relieve_unir`. Antes cada uno lo bajaba por su cuenta (3 + N descargas de la misma region,
+  # hasta 14 jobs a la vez) y Geofabrik cortaba las conexiones («Failed to connect ... Couldn't connect to server», curl 7;
+  # run 47639996042: 57 jobs). Concurrencia baja (3) y reintentos largos en scripts/pbf.sh. Sin token.
+  pbf:
+    name: PBF ${{ matrix.id }}
+    needs: decidir
+    if: needs.decidir.outputs.hay_pbf == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.decidir.outputs.matriz_pbf) }}
+    env:
+      GEOFABRIK_REGION: ${{ matrix.geofabrik }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: PBF de Geofabrik de la region
+        run: bash scripts/pbf.sh trabajo
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pbf-${{ matrix.id }}
+          path: trabajo/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   # Datos de una region (comunidad autonoma) en una matriz region x componente. Sin token (ejecuta Maven/Planetiler, pip
   # y Docker). Cada componente sube su parte de salida/ como artefacto `region-<id>-<componente>`:
   #   mapa     -> mapa-<id>.pmtiles (Planetiler con el PBF de Geofabrik de la region)
@@ -721,8 +768,9 @@ jobs:
   # Planetiler, minimos de datos/regiones-es.json (celdas, hitos, radares fijos) y el tiempo de cada componente.
   region:
     name: Region ${{ matrix.id }} - ${{ matrix.componente }}
-    needs: decidir
-    if: needs.decidir.outputs.hay_regiones == 'true'
+    needs: [decidir, pbf]
+    # `pbf` puede fallar para alguna region (Geofabrik): el job baja el PBF por su cuenta como ultimo recurso.
+    if: ${{ !cancelled() && needs.decidir.result == 'success' && needs.decidir.outputs.hay_regiones == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
@@ -754,15 +802,19 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: PBF de la region (artefacto del job pbf)
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pbf-${{ matrix.id }}
+          path: trabajo
+
+      # Verifica el del artefacto; si falta (el job `pbf` fallo) lo baja con reintentos.
       - name: PBF de Geofabrik de la region
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
-          # El .md5 de Geofabrik nombra el archivo original (<id>-latest.osm.pbf): se compara solo el hash.
-          esperado="$(cut -d' ' -f1 trabajo/region.osm.pbf.md5)"
-          echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
+          bash scripts/pbf.sh trabajo
           ls -l trabajo/region.osm.pbf
 
       - name: Herramientas pyosmium (datos)
@@ -808,13 +860,14 @@ jobs:
           python -I scripts/radares.py --pbf trabajo/region.osm.pbf "${dgt[@]}" \
             --salida "salida/cinemometros-${REGION}.tsv" --region "$REGION"
 
-      # Limites administrativos (provincias admin_level=6 para la rejilla; municipios admin_level=8 para la busqueda).
+      # Limites administrativos (provincias admin_level=6 para la rejilla; municipios admin_level=8 para la busqueda; admin_level=4
+      # solo para Ceuta y Melilla, que no tienen admin_level=8 y su ciudad autonoma es el municipio).
       # tags-filter incluye por defecto las vias y nodos miembros.
       - name: Limites administrativos
         if: matrix.componente == 'datos'
         run: |
           set -euo pipefail
-          osmium tags-filter --overwrite -o trabajo/limites.osm.pbf trabajo/region.osm.pbf r/admin_level=6,8
+          osmium tags-filter --overwrite -o trabajo/limites.osm.pbf trabajo/region.osm.pbf r/admin_level=4,6,8
 
       # Herencia de ids por region: se baja la rejilla y su estado de la ultima release (URL publica, sin token). Sin ellos
       # (primera release de la region) los ids nacen de cero, salvo es-ib, que parte de la de Mallorca (rejilla-mallorca +
@@ -918,8 +971,8 @@ jobs:
   # VERIFICAR en la primera ejecucion: tiempo por trozo (estimado 8 min) y disco.
   relieve_parte:
     name: Relieve ${{ matrix.id }} parte ${{ matrix.parte }}/${{ matrix.partes }}
-    needs: decidir
-    if: needs.decidir.outputs.hay_relieve == 'true'
+    needs: [decidir, pbf]
+    if: ${{ !cancelled() && needs.decidir.result == 'success' && needs.decidir.outputs.hay_relieve == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
@@ -944,14 +997,19 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: PBF de la region (artefacto del job pbf)
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pbf-${{ matrix.id }}
+          path: trabajo
+
+      # Verifica el del artefacto; si falta (el job `pbf` fallo) lo baja con reintentos.
       - name: PBF de Geofabrik de la region
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
-          esperado="$(cut -d' ' -f1 trabajo/region.osm.pbf.md5)"
-          echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
+          bash scripts/pbf.sh trabajo
           ls -l trabajo/region.osm.pbf
 
       - name: Herramientas (pyosmium, pmtiles, GDAL, tippecanoe)
@@ -998,7 +1056,7 @@ jobs:
   # parte, falla (en rojo) y la region se publica sin relieve.
   relieve_unir:
     name: Relieve ${{ matrix.id }} - unir ${{ matrix.partes }} partes
-    needs: [decidir, relieve_parte]
+    needs: [decidir, pbf, relieve_parte]
     if: ${{ !cancelled() && needs.decidir.result == 'success' && needs.decidir.outputs.hay_relieve == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -1043,14 +1101,20 @@ jobs:
             exit 1
           fi
 
+      - name: PBF de la region (artefacto del job pbf)
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pbf-${{ matrix.id }}
+          path: trabajo
+
+      # Verifica el del artefacto; si falta (el job `pbf` fallo) lo baja con reintentos.
       - name: PBF de Geofabrik de la region
         run: |
           set -euo pipefail
           mkdir -p salida trabajo
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
-          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors --connect-timeout 30 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
-          esperado="$(cut -d' ' -f1 trabajo/region.osm.pbf.md5)"
-          echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
+          bash scripts/pbf.sh trabajo
+          ls -l trabajo/region.osm.pbf
 
       - name: Herramientas (pyosmium, pmtiles, GDAL, tippecanoe)
         run: |
@@ -1272,7 +1336,15 @@ jobs:
           } > trabajo/notas.md
           # En borrador: las regiones se suben despues (publicar_region) y `cerrar` anade regiones.json, publica la
           # release como `latest` y aplica la retencion de las 3 ultimas.
-          gh release create "$TAG" salida/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft             --title "Datos Mallorca y regiones $VERSION" --notes-file trabajo/notas.md
+          crear() { gh release create "$TAG" salida/* --repo "$GITHUB_REPOSITORY" --draft "$@" --title "Datos Mallorca y regiones $VERSION" --notes-file trabajo/notas.md; }
+          # Run 47639996042: `--target $GITHUB_SHA` dio «HTTP 403: Resource not accessible by integration» cuando `main` ya habia
+          # avanzado (dos commits nuevos durante el build). Se reintenta sin `--target` (el borrador apunta al HEAD de main; la
+          # app solo lee `latest/download`): publicar lo generado importa mas que el commit exacto de la etiqueta.
+          if ! crear --target "$GITHUB_SHA"; then
+            echo "::warning::gh release create --target $GITHUB_SHA fallo; se reintenta sin --target (HEAD de la rama por defecto)"
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
+            crear
+          fi
 
   # Sube a la release en borrador los archivos de una region. Modo `nuevo`: los de los artefactos de `region` (si estan
   # incompletos y la release anterior trae la region, se reutiliza esa con un aviso). Modo `reutilizar`: la region no se
