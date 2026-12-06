@@ -19,15 +19,23 @@ name: Datos Mallorca y regiones
 # Regiones (H43, contrato en docs/investigacion/espana.md del repo de la app): ademas de Mallorca, el pipeline genera los
 # datos por comunidad autonoma (`mapa-es-ib.pmtiles`, `vias-es-ib.tsv.gz`...) y publica `regiones.json` junto al
 # `manifest.json` de siempre (que no cambia). Jobs nuevos:
-#   region          (contents: read) -> matriz region x componente (mapa, valhalla, datos y, si se pide, relieve); cada
-#                                       componente en su job para no pasar de 6 h ni de la RAM/disco del runner. Sin token.
+#   region          (contents: read) -> matriz region x componente (mapa, valhalla, datos); cada componente en su job para
+#                                       no pasar de 6 h ni de la RAM/disco del runner. Sin token. max-parallel 6.
+#   relieve_parte   (contents: read) -> relieve, curvas y perfil de altura parcial de una PARTE de los trozos de una region
+#                                       (como mucho 10 trozos de z9, ~80 min; scripts/relieve_plan.py). Solo con `relieve_regiones`.
+#                                       max-parallel 8 (con region 6 y build, base, satelite y publicar: <= 20 jobs a la vez).
+#   relieve_unir    (contents: read) -> une las partes de una region (z7-z8, pmtiles, curvas, vias-notas) y sube
+#                                       `region-<id>-relieve`. Si falta una parte, falla y esa region sale sin relieve.
 #   publicar_region (contents: write) -> sube a la release (en borrador) los archivos de una region: los recien generados
 #                                       o, si esa region no se regenera en esta ejecucion, los de la release anterior
-#                                       verificados contra su `regiones.json`.
-#   cerrar          (contents: write) -> escribe `regiones.json`, publica el borrador como release `latest` y aplica la retencion.
+#                                       verificados contra su `regiones.json`. Si una region falla NO tumba la release: se
+#                                       queda sin fragmento y `regiones.json` la marca `"disponible": false`.
+#   cerrar          (contents: write) -> escribe `regiones.json` (TODAS las regiones del catalogo), publica el borrador como
+#                                       release `latest` y aplica la retencion.
 # Las regiones activas salen del input `regiones` (ids `es-ib,es-ct`, `todas` o `ninguna`), de la variable de repositorio
 # `REGIONES` en las ejecuciones programadas y, si no hay ninguna, `es-ib`. El relieve de las regiones (MDT05) es opcional
-# (input `relieve_regiones`) y solo para las regiones con rango de altura verificado en datos/regiones-es.json.
+# (input `relieve_regiones`); las 19 regiones tienen rango de altura verificado en datos/regiones-es.json.
+# Lanzar todo: gh workflow run datos.yml -f regiones=todas -f relieve_regiones=true -f base=true
 # La decision del satelite va en un job previo (y no en build con la API publica sin autenticar) porque la API anonima
 # tiene un limite de 60 peticiones/hora por IP, compartido con otros runners, y fallaria al azar.
 on:
@@ -52,7 +60,7 @@ on:
         type: boolean
         default: false
       relieve_regiones:
-        description: 'Generar tambien relieve, curvas y perfil de altura (MDT05) de las regiones que lo admiten (lento)'
+        description: 'Generar tambien relieve, curvas y perfil de altura (MDT05) de las regiones elegidas, por partes de trozos (~8 min de runner por trozo; lento)'
         type: boolean
         default: false
 
@@ -99,6 +107,9 @@ jobs:
       hay_regiones: ${{ steps.reg.outputs.hay_regiones }}
       matriz_publicar: ${{ steps.reg.outputs.matriz_publicar }}
       hay_publicar: ${{ steps.reg.outputs.hay_publicar }}
+      matriz_relieve: ${{ steps.reg.outputs.matriz_relieve }}
+      hay_relieve: ${{ steps.reg.outputs.hay_relieve }}
+      matriz_unir: ${{ steps.reg.outputs.matriz_unir }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -157,8 +168,6 @@ jobs:
         run: |
           set -euo pipefail
           regiones="${REGIONES_INPUT:-${REGIONES_VAR:-es-ib}}"
-          relieve=()
-          if [ "$RELIEVE_INPUT" = "true" ]; then relieve=(--relieve); fi
           mkdir -p previo-regiones
           if curl -fsSL --retry 3 --max-time 120 --max-filesize 5000000 -o previo-regiones/regiones.json                "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/regiones.json"              && python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' previo-regiones/regiones.json; then
             echo "Indice de regiones previo descargado"
@@ -166,19 +175,31 @@ jobs:
             rm -f previo-regiones/regiones.json
             echo "::notice::Sin regiones.json en la ultima release"
           fi
-          matriz="$(python3 -I scripts/regiones.py matriz --regiones "$regiones" "${relieve[@]}")"
+          matriz="$(python3 -I scripts/regiones.py matriz --regiones "$regiones")"
           publicar="$(python3 -I scripts/regiones.py matriz --publicacion --regiones "$regiones" --previo previo-regiones/regiones.json)"
+          matriz_relieve='{"include":[]}'
+          matriz_unir='{"include":[]}'
+          if [ "$RELIEVE_INPUT" = "true" ]; then
+            matriz_relieve="$(python3 -I scripts/regiones.py matriz --tipo relieve-partes --regiones "$regiones")"
+            matriz_unir="$(python3 -I scripts/regiones.py matriz --tipo relieve-unir --regiones "$regiones")"
+          fi
           hay_regiones=false
           if [ "$matriz" != '{"include":[]}' ]; then hay_regiones=true; fi
+          hay_relieve=false
+          if [ "$matriz_relieve" != '{"include":[]}' ]; then hay_relieve=true; fi
           hay_publicar=false
           if [ "$publicar" != '{"include":[]}' ]; then hay_publicar=true; fi
-          echo "Regiones: $regiones (matriz: $hay_regiones; publicar: $hay_publicar)"
+          echo "Regiones: $regiones (matriz: $hay_regiones; relieve: $hay_relieve; publicar: $hay_publicar)"
           echo "$publicar"
+          echo "Partes de relieve: $(python3 -I -c 'import json, sys; print(len(json.loads(sys.argv[1])["include"]))' "$matriz_relieve")"
           {
             echo "matriz=$matriz"
             echo "hay_regiones=$hay_regiones"
             echo "matriz_publicar=$publicar"
             echo "hay_publicar=$hay_publicar"
+            echo "matriz_relieve=$matriz_relieve"
+            echo "hay_relieve=$hay_relieve"
+            echo "matriz_unir=$matriz_unir"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -695,7 +716,7 @@ jobs:
   #   mapa     -> mapa-<id>.pmtiles (Planetiler con el PBF de Geofabrik de la region)
   #   valhalla -> valhalla-<id>.tar
   #   datos    -> vias, pk, cinemometros (DGT + OSM), rejilla (+ estado, heredando ids), busqueda
-  #   relieve  -> relieve, curvas y vias-notas (perfil de altura); solo con el input relieve_regiones
+  # El relieve (relieve, curvas y vias-notas) va aparte: jobs `relieve_parte` y `relieve_unir`, por trozos.
   # El PBF de Geofabrik YA es la region (no se recorta). VERIFICAR en la primera ejecucion de cada region: xmx de
   # Planetiler, minimos de datos/regiones-es.json (celdas, hitos, radares fijos) y el tiempo de cada componente.
   region:
@@ -711,7 +732,7 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 6
       matrix: ${{ fromJSON(needs.decidir.outputs.matriz) }}
     env:
       # Sin GH_TOKEN en ningun paso de este job.
@@ -744,8 +765,8 @@ jobs:
           echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
           ls -l trabajo/region.osm.pbf
 
-      - name: Herramientas pyosmium (datos, relieve)
-        if: matrix.componente == 'datos' || matrix.componente == 'relieve'
+      - name: Herramientas pyosmium (datos)
+        if: matrix.componente == 'datos'
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check -q --only-binary=:all: "osmium==${OSMIUM_PIP}"
@@ -758,8 +779,8 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends osmium-tool
           osmium --version
 
-      - name: Herramienta pmtiles (mapa, relieve)
-        if: matrix.componente == 'mapa' || matrix.componente == 'relieve'
+      - name: Herramienta pmtiles (mapa)
+        if: matrix.componente == 'mapa'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/pmtiles-dl" "$RUNNER_TEMP/bin"
@@ -882,27 +903,180 @@ jobs:
             --output="$GITHUB_WORKSPACE/salida/mapa-${REGION}.pmtiles" --force
           pmtiles show "$GITHUB_WORKSPACE/salida/mapa-${REGION}.pmtiles"
 
-      # ---- relieve --------------------------------------------------------------------------------------------------
-      - name: Relieve - herramientas (GDAL, tippecanoe)
-        if: matrix.componente == 'relieve'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: region-${{ matrix.id }}-${{ matrix.componente }}
+          path: salida/
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  # Relieve de una region por partes (H46 relieve de las 19 regiones). El MDT05 de una region grande no cabe en el disco del
+  # runner (14 GB) ni en 6 h: scripts/relieve_plan.py parte la region en trozos (una tesela de z9, DEM de z13 de 8192 x 8192 px)
+  # y los reparte en partes de <= 10 trozos (~80 min). Cada parte, por trozo: MDT05 por WCS -> teselas Terrarium z9-z13 al
+  # MBTiles de la parte -> perfil de altura parcial de las vias -> curvas de nivel -> se borra el trozo.
+  # VERIFICAR en la primera ejecucion: tiempo por trozo (estimado 8 min) y disco.
+  relieve_parte:
+    name: Relieve ${{ matrix.id }} parte ${{ matrix.parte }}/${{ matrix.partes }}
+    needs: decidir
+    if: needs.decidir.outputs.hay_relieve == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.decidir.outputs.matriz_relieve) }}
+    env:
+      # Sin GH_TOKEN en ningun paso de este job.
+      REGION: ${{ matrix.id }}
+      GEOFABRIK_REGION: ${{ matrix.geofabrik }}
+      BBOX_REGION: ${{ matrix.bbox }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: PBF de Geofabrik de la region
         run: |
           set -euo pipefail
+          mkdir -p salida trabajo
+          curl -fsSL --retry 3 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
+          curl -fsSL --retry 3 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
+          esperado="$(cut -d' ' -f1 trabajo/region.osm.pbf.md5)"
+          echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
+          ls -l trabajo/region.osm.pbf
+
+      - name: Herramientas (pyosmium, pmtiles, GDAL, tippecanoe)
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -q --only-binary=:all: "osmium==${OSMIUM_PIP}"
+          mkdir -p "$RUNNER_TEMP/pmtiles-dl" "$RUNNER_TEMP/bin"
+          archivo="go-pmtiles_${PMTILES}_Linux_x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pmtiles-dl/$archivo" \
+            "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES}/${archivo}"
+          (cd "$RUNNER_TEMP/pmtiles-dl" && echo "${PMTILES_SHA256}  ${archivo}" | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/pmtiles-dl/$archivo" -C "$RUNNER_TEMP/bin" pmtiles
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends gdal-bin python3-gdal python3-numpy tippecanoe
 
-      - name: Relieve y curvas de nivel (MDT05)
-        if: matrix.componente == 'relieve'
-        timeout-minutes: 300
+      # Las vias de la region (el perfil parcial de cada trozo mide las muestras que caen en el).
+      - name: Vias
+        run: python -I scripts/vias.py trabajo/region.osm.pbf trabajo/vias.tsv.gz
+
+      - name: Relieve, curvas y perfil parcial de la parte (MDT05)
+        timeout-minutes: 330
         env:
           ALTURA_MAX_M: ${{ matrix.altura_max_valida }}
           ALTURA_ESPERADA_M: ${{ matrix.dem_esperada }}
           WCS_COBERTURA: ${{ matrix.wcs_cobertura }}
           EPSG_MDT: ${{ matrix.epsg_mdt }}
-        run: BBOX="$BBOX_REGION" SUFIJO="$REGION" bash scripts/relieve.sh salida
+          PARTE: ${{ matrix.parte }}
+          PARTES: ${{ matrix.partes }}
+        run: |
+          MODO=parte SUFIJO="$REGION" BBOX="$BBOX_REGION" VIAS_GZ="$PWD/trabajo/vias.tsv.gz" \
+            bash scripts/relieve.sh salida
 
-      - name: Perfil de altura de las vias (MDT05)
-        if: matrix.componente == 'relieve'
-        timeout-minutes: 120
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relieve-parte-${{ matrix.id }}-${{ matrix.parte }}
+          path: salida/
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  # Une las partes de relieve de una region: relieve-<id>.pmtiles (z7-z8 desde z9), curvas-<id>.pmtiles y
+  # vias-notas-<id>.tsv.gz (perfil de altura). Sube `region-<id>-relieve`, que recoge publicar_region con el resto. Si falta una
+  # parte, falla (en rojo) y la region se publica sin relieve.
+  relieve_unir:
+    name: Relieve ${{ matrix.id }} - unir ${{ matrix.partes }} partes
+    needs: [decidir, relieve_parte]
+    if: ${{ !cancelled() && needs.decidir.result == 'success' && needs.decidir.outputs.hay_relieve == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.decidir.outputs.matriz_unir) }}
+    env:
+      REGION: ${{ matrix.id }}
+      GEOFABRIK_REGION: ${{ matrix.geofabrik }}
+      BBOX_REGION: ${{ matrix.bbox }}
+      PARTES: ${{ matrix.partes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Partes de relieve de la region (artefactos)
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: relieve-parte-${{ matrix.id }}-*
+          merge-multiple: true
+          path: partes
+
+      - name: Comprobar que estan todas las partes
+        run: |
+          set -euo pipefail
+          mkdir -p partes
+          hay="$(find partes -maxdepth 1 -name 'relieve-parte-*.mbtiles' | wc -l)"
+          echo "Archivos en partes/: $(find partes -maxdepth 1 -type f | wc -l); partes de relieve: ${hay} de ${PARTES}"
+          if [ "$hay" -ne "$PARTES" ]; then
+            echo "::error::Relieve de ${REGION}: hay ${hay} partes de ${PARTES} (alguna fallo): la region se publica sin relieve"
+            exit 1
+          fi
+
+      - name: PBF de Geofabrik de la region
+        run: |
+          set -euo pipefail
+          mkdir -p salida trabajo
+          curl -fsSL --retry 3 -o trabajo/region.osm.pbf "$GEOFABRIK_REGION"
+          curl -fsSL --retry 3 -o trabajo/region.osm.pbf.md5 "${GEOFABRIK_REGION}.md5"
+          esperado="$(cut -d' ' -f1 trabajo/region.osm.pbf.md5)"
+          echo "${esperado}  trabajo/region.osm.pbf" | md5sum -c -
+
+      - name: Herramientas (pyosmium, pmtiles, GDAL, tippecanoe)
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -q --only-binary=:all: "osmium==${OSMIUM_PIP}"
+          mkdir -p "$RUNNER_TEMP/pmtiles-dl" "$RUNNER_TEMP/bin"
+          archivo="go-pmtiles_${PMTILES}_Linux_x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pmtiles-dl/$archivo" \
+            "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES}/${archivo}"
+          (cd "$RUNNER_TEMP/pmtiles-dl" && echo "${PMTILES_SHA256}  ${archivo}" | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/pmtiles-dl/$archivo" -C "$RUNNER_TEMP/bin" pmtiles
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gdal-bin python3-gdal python3-numpy tippecanoe
+
+      - name: Unir relieve y curvas
+        timeout-minutes: 90
+        env:
+          ALTURA_MAX_M: ${{ matrix.altura_max_valida }}
+          ALTURA_ESPERADA_M: ${{ matrix.dem_esperada }}
+        run: |
+          MODO=unir SUFIJO="$REGION" BBOX="$BBOX_REGION" PARTES_DIR="$PWD/partes" bash scripts/relieve.sh salida
+
+      # Perfil de altura de las vias: une los perfiles parciales de cada trozo (sin GDAL) y comprueba que es creible.
+      - name: Perfil de altura de las vias (une los parciales)
+        timeout-minutes: 60
         env:
           VIAS_MIN: ${{ matrix.vias_min }}
           VIAS_MAX: ${{ matrix.vias_max }}
@@ -910,13 +1084,14 @@ jobs:
           set -euo pipefail
           python -I scripts/vias.py trabajo/region.osm.pbf trabajo/vias.tsv.gz
           python -I scripts/vias_notas.py etiquetas trabajo/region.osm.pbf trabajo/vias-notas-etiquetas.tsv
-          /usr/bin/python3 -I scripts/vias_notas.py perfil trabajo/vias.tsv.gz trabajo/relieve/mdt05.vrt \
-            trabajo/vias-notas-etiquetas.tsv "salida/vias-notas-${REGION}.tsv.gz" \
+          python -I scripts/vias_notas.py perfil-unir trabajo/vias.tsv.gz trabajo/vias-notas-etiquetas.tsv \
+            "salida/vias-notas-${REGION}.tsv.gz" partes/perfil-parcial-*.tsv.gz \
             --altura-min "$VIAS_MIN" --altura-max "$VIAS_MAX"
+          ls -l salida
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: region-${{ matrix.id }}-${{ matrix.componente }}
+          name: region-${{ matrix.id }}-relieve
           path: salida/
           if-no-files-found: error
           retention-days: 2
@@ -1106,7 +1281,7 @@ jobs:
   # se guarda como artefacto para que `cerrar` escriba regiones.json.
   publicar_region:
     name: Publicar region ${{ matrix.id }} (${{ matrix.modo }})
-    needs: [decidir, publicar, region]
+    needs: [decidir, publicar, region, relieve_unir]
     if: ${{ !cancelled() && needs.publicar.result == 'success' && needs.decidir.outputs.hay_publicar == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -1140,8 +1315,11 @@ jobs:
           merge-multiple: true
           path: salida-region
 
-      # Region generada y completa (mapa + vias) o, si falta algo, la de la release anterior.
+      # Region generada y completa (mapa + vias) o, si falta algo, la de la release anterior. Si no hay ni una ni otra, la region
+      # no se publica (queda `"disponible": false` en regiones.json) pero NO falla el job: no tumba la release de las demas.
       - name: Decidir el origen de los archivos
+        id: origen
+        continue-on-error: true
         run: |
           set -euo pipefail
           mkdir -p salida-region previo-regiones fragmentos
@@ -1158,9 +1336,9 @@ jobs:
             curl -fsSL --retry 3 --max-time 120 --max-filesize 5000000 -o previo-regiones/regiones.json \
               "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/regiones.json" \
               || { echo "::error::No hay regiones.json previo del que reutilizar ${REGION}"; exit 1; }
-            python3 -I -c 'import json, sys; sys.exit(0 if any(r["id"] == sys.argv[2] for r in json.load(open(sys.argv[1], encoding="utf-8"))["regiones"]) else 1)' \
+            python3 -I -c 'import json, sys; sys.exit(0 if any(r["id"] == sys.argv[2] and r.get("disponible", True) for r in json.load(open(sys.argv[1], encoding="utf-8"))["regiones"]) else 1)' \
               previo-regiones/regiones.json "$REGION" \
-              || { echo "::error::La release anterior no trae la region ${REGION}"; exit 1; }
+              || { echo "::error::La release anterior no trae la region ${REGION} (o no estaba disponible)"; exit 1; }
             rm -rf salida-region
             mkdir -p salida-region
             gh release download --repo "$GITHUB_REPOSITORY" --dir salida-region --clobber --pattern "*-${REGION}.*"
@@ -1171,6 +1349,9 @@ jobs:
       # Calcula bytes y sha256 de cada archivo (parte en <nombre>.partN los de >= 2 GiB, limite de GitHub) y, si se
       # reutiliza, comprueba que coinciden con los del regiones.json previo.
       - name: Fragmento de regiones.json (sha256 y partes)
+        id: fragmento
+        if: steps.origen.outcome == 'success'
+        continue-on-error: true
         run: |
           set -euo pipefail
           previo=()
@@ -1180,18 +1361,36 @@ jobs:
           ls -l salida-region
 
       - name: Subir los archivos a la release en borrador
+        id: subida
+        if: steps.fragmento.outcome == 'success'
+        continue-on-error: true
         run: |
           set -euo pipefail
           # Solo los de la region: `*-<id>.*` (incluye `.partN` y `rejilla-estado-<id>.json`).
           archivos=(salida-region/*-"${REGION}".*)
           gh release upload "$TAG" "${archivos[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
+      # Una subida a medias dejaria archivos sueltos de la region en el borrador (sin fragmento no estan en regiones.json).
+      - name: Limpiar una subida a medias
+        if: steps.subida.outcome == 'failure'
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
+            | { grep -E -- "-${REGION}\." || true; } \
+            | while read -r nombre; do gh release delete-asset "$TAG" "$nombre" --repo "$GITHUB_REPOSITORY" -y || true; done
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.subida.outcome == 'success'
         with:
           name: fragmento-${{ matrix.id }}
           path: fragmentos/
           if-no-files-found: error
           retention-days: 2
+
+      - name: Region no publicada
+        if: steps.subida.outcome != 'success'
+        run: |
+          echo "::warning::La region ${REGION} no se publica en esta release (sin datos completos ni release anterior que reutilizar): queda disponible=false"
+          echo "La region ${REGION} queda **disponible=false** en esta release." >> "$GITHUB_STEP_SUMMARY"
 
   # Cierra la release: regiones.json (base con relays.json + las regiones subidas), publica el borrador como `latest`
   # y aplica la retencion. Si alguna region fallo, el borrador queda sin publicar y la release `latest` sigue siendo la
@@ -1265,7 +1464,20 @@ jobs:
           set -euo pipefail
           mkdir -p fragmentos
           python3 -I scripts/regiones.py indice --fragmentos fragmentos --base base-dir --salida regiones.json
-          python3 -I -c 'import json; d = json.load(open("regiones.json", encoding="utf-8")); print([r["id"] for r in d["regiones"]], [a["nombre"] for a in d["base"]["archivos"]])'
+          python3 -I -c 'import json; d = json.load(open("regiones.json", encoding="utf-8")); print([r["id"] for r in d["regiones"] if r.get("disponible", True)], [a["nombre"] for a in d["base"]["archivos"]])'
+          python3 -I - <<'RESUMEN'
+          import json
+
+          d = json.load(open("regiones.json", encoding="utf-8"))
+          rs = d["regiones"]
+          no = [r["id"] for r in rs if not r.get("disponible", True)]
+          sin_relieve = [r["id"] for r in rs if r.get("disponible", True) and not any(a["id"] == "relieve" for a in r["archivos"])]
+          print(f"Regiones: {len(rs) - len(no)} disponibles de {len(rs)}")
+          if no:
+              print("::warning::Regiones no disponibles (se pintan «Pronto»): " + ", ".join(no))
+          if sin_relieve:
+              print("::notice::Disponibles sin relieve: " + ", ".join(sin_relieve))
+          RESUMEN
           gh release upload "$TAG" regiones.json --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Publicar el borrador como ultima release
