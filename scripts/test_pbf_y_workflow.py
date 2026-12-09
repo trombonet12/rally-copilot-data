@@ -169,7 +169,7 @@ class PbfRegionesTest(unittest.TestCase):
 
     IDS = "es-ct,es-ga,es-md,es-pv"  # + es-ib (siempre)
 
-    def _ejecutar(self, t, **entorno):
+    def _ejecutar(self, t, ids=None, **entorno):
         python = sys.executable.replace("\\", "/")  # el `python3` del PATH puede no existir (Windows): se usa este
         for nombre, contenido in (("curl", CURL_FALSO), ("osmium", OSMIUM_FALSO),
                                   ("python3", f'#!/usr/bin/env bash\nexec "{python}" "$@"\n')):
@@ -181,9 +181,9 @@ class PbfRegionesTest(unittest.TestCase):
         env = {**os.environ, "PATH": t + os.pathsep + os.environ["PATH"], "MD5_PRUEBA": hashlib.md5(contenido).hexdigest(),
                "CONTENIDO_PRUEBA": contenido.decode(), "FALLA_GEOFABRIK": "0", "ES_URLS": "https://download.geofabrik.de/e/spain.osm.pbf",
                "CANARIAS_URL": "https://download.geofabrik.de/c.osm.pbf", "PBF_MEM_KB": "100000000", "PBF_TANDA": "2",
-               "FALLA_TANDA": "0", "FALLA_IDS": "", **entorno}
+               "FALLA_TANDA": "0", "FALLA_IDS": "", "PBF_MIN_BYTES": "1", **entorno}
         salida = os.path.join(t, "pbf")
-        return subprocess.run([BASH, os.path.join(AQUI, "pbf-regiones.sh"), self.IDS, salida, os.path.join(t, "descargas")],
+        return subprocess.run([BASH, os.path.join(AQUI, "pbf-regiones.sh"), ids or self.IDS, salida, os.path.join(t, "descargas")],
                               env=env, capture_output=True, text=True), salida
 
     def _llamadas(self, t):
@@ -218,6 +218,32 @@ class PbfRegionesTest(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(salida)), ["es-ct", "es-ib", "es-md", "es-pv"])
             for i in os.listdir(salida):
                 self.assertTrue(os.path.getsize(os.path.join(salida, i, "region.osm.pbf.md5")) > 0, i)
+
+    def test_canarias_se_baja_siempre_aparte_aunque_spain_venga_del_espejo(self):
+        """Run 47693829091: el espejo de openstreetmap.fr no trae Canarias y es-cn salio vacio (3 KB); ahora va siempre aparte."""
+        with tempfile.TemporaryDirectory() as t:
+            r, salida = self._ejecutar(
+                t, ids="es-cn,es-ct", FALLA_GEOFABRIK="1",
+                ES_URLS="https://download.geofabrik.de/e/spain.osm.pbf https://download.openstreetmap.fr/extracts/europe/spain.osm.pbf",
+                CANARIAS_URL="https://download.geofabrik.de/c.osm.pbf "
+                             "https://download.openstreetmap.fr/extracts/africa/spain/canarias.osm.pbf")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(sorted(os.listdir(salida)), ["es-cn", "es-ct", "es-ib"])
+            with open(os.path.join(salida, "es-cn", "region.osm.pbf"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "spain-de-prueba")  # el de la descarga de Canarias, no un recorte de spain
+            self.assertGreater(os.path.getsize(os.path.join(salida, "es-cn", "region.osm.pbf.md5")), 0)
+            with open(os.path.join(t, "peticiones.txt"), encoding="utf-8") as f:
+                self.assertIn("africa/spain/canarias.osm.pbf", f.read())
+            with open(os.path.join(t, "llamadas.txt"), encoding="utf-8") as f:
+                self.assertNotIn("es-cn", f.read())  # no entra en el recorte por contorno
+
+    def test_un_recorte_vacio_deja_la_region_sin_pbf(self):
+        with tempfile.TemporaryDirectory() as t:
+            r, salida = self._ejecutar(t, ids="es-cn", PBF_MIN_BYTES="1000000")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("Regiones sin PBF:", r.stdout)
+            self.assertIn("es-cn", r.stdout.split("Regiones sin PBF:")[1])
+            self.assertFalse(os.path.exists(os.path.join(salida, "es-cn")))
 
 
 MVN_FALSO = """#!/usr/bin/env bash
@@ -275,6 +301,14 @@ class WorkflowPbfTest(unittest.TestCase):
         self.assertLess(pbf.index("Liberar disco del runner"), pbf.index("scripts/pbf-regiones.sh"))
         for i in re.findall(r"^          name: pbf-(es-[a-z]{2})$", pbf, re.M):
             self.assertIn(f"if: ${{{{ !cancelled() && hashFiles('trabajo/pbf/{i}/region.osm.pbf') != '' }}}}", pbf)
+
+    def test_canarias_tiene_espejo_y_la_publicacion_reintenta_las_descargas_de_gh(self):
+        texto = _workflow()
+        pbf = _job(texto, "pbf")
+        self.assertIn("africa/spain/canarias.osm.pbf", pbf)  # el spain del espejo no trae Canarias
+        publicar = _job(texto, "publicar")
+        self.assertIn("reintentar() {", publicar)  # run 47693829091: «connection reset by peer» tumbo la release entera
+        self.assertNotRegex(publicar, r"(?<!reintentar )gh release (download|list)")
 
     def test_maven_se_reintenta_con_el_espejo_en_los_tres_jobs_de_planetiler(self):
         texto = _workflow()

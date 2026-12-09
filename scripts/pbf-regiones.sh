@@ -5,10 +5,13 @@
 #     <salida>    carpeta de salida: <salida>/<id>/region.osm.pbf + region.osm.pbf.md5 (md5 propio: lo verifican los jobs que
 #                 reciben el artefacto `pbf-<id>` con `PBF_SOLO_VERIFICAR=1 bash scripts/pbf.sh`).
 #     <trabajo>   carpeta temporal para las descargas (por defecto <salida>/../descargas; se borra al terminar).
-#   ES_URLS       URLs de spain-latest en orden de preferencia (Geofabrik y el espejo de download.openstreetmap.fr, que si
-#                 incluye Canarias). Cada una con su `.md5`.
-#   CANARIAS_URL  PBF de Canarias de Geofabrik (no esta en el spain-latest de Geofabrik; ~60 MB). Si la descarga falla, el
-#                 job sigue sin es-cn (el resto de regiones y Mallorca no dependen de el).
+#   ES_URLS       URLs de spain-latest en orden de preferencia (Geofabrik y el espejo de download.openstreetmap.fr). Cada una
+#                 con su `.md5`. Ninguna trae Canarias: el spain.osm.pbf del espejo tampoco (run 47693829091: el recorte de
+#                 es-cn salio vacio, 3 KB, y todos sus jobs fallaron con «vias: 0»).
+#   CANARIAS_URL  PBF de Canarias, siempre aparte (~60 MB); puede ser una lista de URLs separadas por espacios (Geofabrik y el
+#                 espejo africa/spain/canarias.osm.pbf de openstreetmap.fr). Si la descarga falla, el job sigue sin es-cn
+#                 (el resto de regiones y Mallorca no dependen de el).
+#   PBF_MIN_BYTES (100000)  un recorte menor se considera vacio y esa region queda sin PBF (el menor real, Ceuta, pesa ~700 KB).
 # `osmium extract --config` lee spain-latest una vez por tanda y escribe las regiones de la tanda (ver «Recorte por tandas»):
 # `--strategy=smart` mantiene completas las relaciones multipoligono que cruzan el borde y `-S complete-partial-relations=50`
 # completa las que ya tienen mas de la mitad de sus miembros dentro (la ciudad autonoma de Ceuta se recorta por el mar y su
@@ -33,15 +36,11 @@ GEOFABRIK_REGION="$es_urls" PBF_RETARDO_MAX=0 PBF_RONDAS="${PBF_RONDAS:-4}" PBF_
 fuente="$(cat "$trabajo/espana/fuente.txt")"
 echo "spain-latest de: $fuente"
 
+# Canarias nunca esta en spain-latest (ni en Geofabrik ni en el espejo): va siempre aparte y fuera del recorte por contorno.
 canarias=sin
 canarias_aparte=false
 case ",$ids," in
-  *,es-cn,*)
-    case "$fuente" in
-      *openstreetmap.fr*) canarias=con ;;  # el espejo trae Canarias dentro de su Spain
-      *) canarias_aparte=true ;;
-    esac
-    ;;
+  *,es-cn,*) canarias_aparte=true ;;
 esac
 
 if [ "$canarias_aparte" = true ]; then
@@ -66,7 +65,7 @@ mem_kb="${PBF_MEM_KB:-$(awk '/^MemTotal:/ { printf "%d", $2 * 0.9 }' /proc/memin
 
 lista=()
 for id in ${ids//,/ }; do
-  if [ "$id" = es-cn ] && [ "$canarias" != con ]; then continue; fi  # Canarias va aparte (o no va)
+  if [ "$id" = es-cn ]; then continue; fi  # Canarias va aparte (o no va)
   lista+=("$id")
 done
 
@@ -104,9 +103,11 @@ done
 rm -rf "$trabajo"
 
 # md5 propio de cada recorte y comprobacion de que no esta vacio; se escribe como `<md5>  region.osm.pbf` (lo que lee pbf.sh).
+min_bytes="${PBF_MIN_BYTES:-100000}"
 for id in "${lista[@]}"; do
   pbf="$salida/$id/region.osm.pbf"
-  if [ ! -s "$pbf" ]; then
+  if [ ! -s "$pbf" ] || [ "$(stat -c %s "$pbf")" -lt "$min_bytes" ]; then
+    echo "::warning::${id}: recorte vacio o menor de ${min_bytes} bytes"
     fallidas+=("$id")
     rm -rf "${salida:?}/$id"
     continue
@@ -114,6 +115,11 @@ for id in "${lista[@]}"; do
   (cd "$salida/$id" && md5sum region.osm.pbf > region.osm.pbf.md5)
   echo "${id}: $(stat -c %s "$pbf") bytes"
 done
+if [ -s "$salida/es-cn/region.osm.pbf" ] && [ "$(stat -c %s "$salida/es-cn/region.osm.pbf")" -lt "$min_bytes" ]; then
+  echo "::error::es-cn: el PBF de Canarias pesa menos de ${min_bytes} bytes: se descarta (es-cn queda sin PBF)"
+  rm -rf "${salida:?}/es-cn"
+  fallidas+=("es-cn")
+fi
 if [ -s "$salida/es-cn/region.osm.pbf" ] && [ ! -s "$salida/es-cn/region.osm.pbf.md5" ]; then
   (cd "$salida/es-cn" && md5sum region.osm.pbf > region.osm.pbf.md5)
   echo "es-cn: $(stat -c %s "$salida/es-cn/region.osm.pbf") bytes"
