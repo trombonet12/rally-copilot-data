@@ -669,7 +669,7 @@ jobs:
           set -euo pipefail
           mkdir -p salida trabajo/data/sources
           # scripts/pbf.sh: reintentos largos y verificacion del .md5 (run 47646912002: curl 7 «Couldn't connect to server»).
-          # España con el espejo de download.openstreetmap.fr (que ya trae Canarias: merge deduplica) si Geofabrik corta.
+          # España con el espejo de download.openstreetmap.fr si Geofabrik corta (el espejo NO trae Canarias: va aparte, abajo).
           GEOFABRIK_REGION="https://download.geofabrik.de/europe/spain-latest.osm.pbf https://download.openstreetmap.fr/extracts/europe/spain.osm.pbf" \
             bash scripts/pbf.sh trabajo/dl
           mv trabajo/dl/region.osm.pbf trabajo/spain-latest.osm.pbf
@@ -742,7 +742,7 @@ jobs:
   # Antes eran 19 descargas (una por region, mas las de Mallorca y el pack base) y Geofabrik cortaba las conexiones de las IP
   # de GitHub («Couldn't connect to server», curl 7) aunque hubiera reintentos y max-parallel 2: run 47662986663 (es-ar, es-cl,
   # es-vc y el propio «Generar datos» de Mallorca). Las regiones elegidas mas es-ib (siempre); Canarias no va en el spain-latest
-  # de Geofabrik: se baja aparte (60 MB) salvo que la descarga salga del espejo, que si la incluye. Si Canarias falla solo
+  # de Geofabrik ni en el del espejo: se baja siempre aparte (60 MB). Si Canarias falla solo
   # se queda sin artefacto es-cn. Si el recorte falla para una region, solo esa queda sin artefacto. Un paso de subida por
   # region (el catalogo fija 19; test_workflow.py vigila que esten todas).
   # Sin token. Disco: ~1,5 GB de spain-latest + ~2 GB de recortes.
@@ -760,7 +760,10 @@ jobs:
       ES_URLS: >-
         https://download.geofabrik.de/europe/spain-latest.osm.pbf
         https://download.openstreetmap.fr/extracts/europe/spain.osm.pbf
-      CANARIAS_URL: https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf
+      # Canarias no esta en ningun spain (ni Geofabrik ni el espejo): se baja aparte, de Geofabrik o del espejo de openstreetmap.fr.
+      CANARIAS_URL: >-
+        https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf
+        https://download.openstreetmap.fr/extracts/africa/spain/canarias.osm.pbf
       REGIONES_PBF: ${{ needs.decidir.outputs.regiones_pbf }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1409,7 +1412,10 @@ jobs:
       - name: Borradores huerfanos
         run: |
           set -euo pipefail
-          huerfanos="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft             --jq '.[] | select(.isDraft and (.tagName | startswith("datos-"))) | .tagName')"
+          # Un corte de red puntual («connection reset by peer», run 47693829091) no debe tumbar la release de todas las regiones.
+          reintentar() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "::warning::Intento $n de 5 fallido: $1 $2 $3" >&2; sleep $((n * 20)); done; return 1; }
+          huerfanos="$(reintentar gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft \
+            --jq '.[] | select(.isDraft and (.tagName | startswith("datos-"))) | .tagName')"
           for t in $huerfanos; do
             echo "Borrando borrador huerfano $t"
             # Un borrador no tiene etiqueta creada: sin --cleanup-tag; si no se puede borrar, se avisa y se sigue.
@@ -1423,7 +1429,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p previo
-          gh release download --repo "$GITHUB_REPOSITORY" --dir previo --clobber \
+          # Un corte de red puntual («connection reset by peer», run 47693829091) no debe tumbar la release de todas las regiones.
+          reintentar() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "::warning::Intento $n de 5 fallido: $1 $2 $3" >&2; sleep $((n * 20)); done; return 1; }
+          reintentar gh release download --repo "$GITHUB_REPOSITORY" --dir previo --clobber \
             --pattern 'pnoa-mallorca-z16.pmtiles' --pattern 'manifest.json'
           version_sat="$(jq -r '.archivos[] | select(.id == "satelite") | .version // empty' previo/manifest.json)"
           sha_sat="$(jq -r '.archivos[] | select(.id == "satelite") | .sha256 // empty' previo/manifest.json)"
@@ -1443,7 +1451,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p previo-vec
-          gh release download --repo "$GITHUB_REPOSITORY" --dir previo-vec --clobber \
+          # Un corte de red puntual («connection reset by peer», run 47693829091) no debe tumbar la release de todas las regiones.
+          reintentar() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "::warning::Intento $n de 5 fallido: $1 $2 $3" >&2; sleep $((n * 20)); done; return 1; }
+          reintentar gh release download --repo "$GITHUB_REPOSITORY" --dir previo-vec --clobber \
             --pattern 'mallorca.pmtiles' --pattern 'manifest.json'
           version_vec="$(jq -r '.archivos[] | select(.id == "vectorial") | .version // empty' previo-vec/manifest.json)"
           sha_vec="$(jq -r '.archivos[] | select(.id == "vectorial") | .sha256 // empty' previo-vec/manifest.json)"
@@ -1482,7 +1492,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p previo-z17
-          if ! gh release download --repo "$GITHUB_REPOSITORY" --dir previo-z17 --clobber \
+          # Un corte de red puntual («connection reset by peer», run 47693829091) no debe tumbar la release de todas las regiones.
+          reintentar() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "::warning::Intento $n de 5 fallido: $1 $2 $3" >&2; sleep $((n * 20)); done; return 1; }
+          if ! reintentar gh release download --repo "$GITHUB_REPOSITORY" --dir previo-z17 --clobber \
             --pattern 'pnoa-mallorca-z17.pmtiles' --pattern 'manifest-extra.json'; then
             if [ "$REGENERAR_Z17" != "true" ]; then
               echo "::error::La release previa deberia traer el satelite z17 y no se pudo descargar"
