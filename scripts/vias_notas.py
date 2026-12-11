@@ -24,7 +24,8 @@ Formato de `vias-notas-mallorca.tsv.gz` (v1), UTF-8, campos separados por tabula
   N  lat_e6,lon_e6  tipo                                                    (nodo con algo que avisar)
   P  id_via  5  z0_dm,d1,d2,...                                             (perfil de altura de la vía)
 `V` solo existe para vías con alguna de esas etiquetas. `tipo` de `N`: valor de `traffic_calming` (bump, hump, table…),
-`ford`, `level_crossing`, `stop`, `give_way`, `traffic_signals` o `hazard:<valor>`.
+`ford`, `level_crossing`, `stop`, `give_way`, `traffic_signals`, `crossing` o `crossing:<valor>` (paso de peatones,
+valor de `crossing=*`: `zebra`, `marked`, `unmarked`, `uncontrolled`…; `crossing=no` se descarta) o `hazard:<valor>`.
 `P` va para CADA vía de vias-mallorca (mismo `id`; la geometría es la de ese archivo). Las alturas son del MDT05 en
 decímetros enteros: la primera absoluta y las demás, diferencia con la anterior. Muestras a lo largo de la polilínea:
 a 0, 5, 10… m desde el primer nodo y una última en el último nodo (distancia total L; nº de muestras = ceil(L/5) + 1).
@@ -66,7 +67,8 @@ def campos_via(tags):
 
 
 def tipo_nodo(tags):
-    """Tipo de aviso de un nodo (ver cabecera) o None. Prioridad: traffic_calming, ford, paso a nivel, highway, hazard."""
+    """Tipo de aviso de un nodo (ver cabecera) o None. Prioridad: traffic_calming, ford, paso a nivel, highway
+    (stop, give_way, traffic_signals, crossing), hazard."""
     calming = limpio(tags.get("traffic_calming"))
     if calming and calming != "no":
         return calming
@@ -76,6 +78,11 @@ def tipo_nodo(tags):
         return "level_crossing"
     if tags.get("highway") in HIGHWAY_NODO:
         return tags.get("highway")
+    if tags.get("highway") == "crossing":
+        paso = limpio(tags.get("crossing"))
+        if paso == "no":
+            return None
+        return "crossing:" + paso if paso else "crossing"
     peligro = limpio(tags.get("hazard"))
     if peligro and peligro != "no":
         return "hazard:" + peligro

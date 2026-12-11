@@ -303,7 +303,12 @@ class ViasNotasTest(unittest.TestCase):
         self.assertIsNone(tipo({"railway": "station"}))
         for valor in ("stop", "give_way", "traffic_signals"):
             self.assertEqual(tipo({"highway": valor}), valor)
-        self.assertIsNone(tipo({"highway": "crossing"}))
+        self.assertEqual(tipo({"highway": "crossing"}), "crossing")
+        self.assertEqual(tipo({"highway": "crossing", "crossing": "zebra"}), "crossing:zebra")
+        self.assertEqual(tipo({"highway": "crossing", "crossing": "unmarked"}), "crossing:unmarked")
+        self.assertIsNone(tipo({"highway": "crossing", "crossing": "no"}))
+        self.assertEqual(tipo({"highway": "traffic_signals", "crossing": "traffic_signals"}), "traffic_signals")
+        self.assertEqual(tipo({"highway": "crossing", "traffic_calming": "table"}), "table")
         self.assertEqual(tipo({"hazard": "animals"}), "hazard:animals")
         self.assertIsNone(tipo({"hazard": "no"}))
         self.assertIsNone(tipo({}))

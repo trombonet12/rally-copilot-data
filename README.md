@@ -174,7 +174,8 @@ del repo de la app.
   P  id_via  5  z0_dm,d1,d2,...                                          (una por cada vía de vias-mallorca)
   ```
 - `tipo` de `N`: valor de `traffic_calming` (`bump`, `hump`, `table`…), `ford`, `level_crossing`, `stop`, `give_way`,
-  `traffic_signals` o `hazard:<valor>`. Las clases de vía son las de `vias.py`.
+  `traffic_signals`, `crossing` o `crossing:<valor>` (paso de peatones; valor de `crossing=*`, `crossing=no` se descarta) o
+  `hazard:<valor>`. Las clases de vía son las de `vias.py`.
 - `P`: altura del MDT05 (interpolación bilineal) en decímetros enteros cada 5 m a lo largo de la polilínea de la vía en
   `vias-mallorca` (mismo `id`): muestras a 0, 5, 10… m desde el primer nodo y una última en el último nodo (L = longitud;
   nº de muestras = ceil(L/5) + 1; distancia equirrectangular, R = 6371000 m). El primer valor es absoluto y los demás,
