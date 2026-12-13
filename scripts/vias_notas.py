@@ -24,8 +24,12 @@ Formato de `vias-notas-mallorca.tsv.gz` (v1), UTF-8, campos separados por tabula
   N  lat_e6,lon_e6  tipo                                                    (nodo con algo que avisar)
   P  id_via  5  z0_dm,d1,d2,...                                             (perfil de altura de la vía)
 `V` solo existe para vías con alguna de esas etiquetas. `tipo` de `N`: valor de `traffic_calming` (bump, hump, table…),
-`ford`, `level_crossing`, `stop`, `give_way`, `traffic_signals`, `crossing` o `crossing:<valor>` (paso de peatones,
+`ford` (solo vértices de una vía circulable), `level_crossing`, `stop`, `give_way`, `traffic_signals`, `crossing` o
+`crossing:<valor>` (paso de peatones,
 valor de `crossing=*`: `zebra`, `marked`, `unmarked`, `uncontrolled`…; `crossing=no` se descarta) o `hazard:<valor>`.
+Un nodo con varios avisos (p. ej. resalto y stop) lleva una línea `N` por tipo, con las mismas coordenadas. `traffic_calming`
+se emite tal cual (`bump`, `hump`, `table`, `cushion`, `chicane`, `choker`, `yes`…) salvo `rumble_strip`(s), que va como
+`rumble_strip` (bandas sonoras).
 `P` va para CADA vía de vias-mallorca (mismo `id`; la geometría es la de ese archivo). Las alturas son del MDT05 en
 decímetros enteros: la primera absoluta y las demás, diferencia con la anterior. Muestras a lo largo de la polilínea:
 a 0, 5, 10… m desde el primer nodo y una última en el último nodo (distancia total L; nº de muestras = ceil(L/5) + 1).
@@ -66,27 +70,45 @@ def campos_via(tags):
     return campos if any(campos) else None
 
 
-def tipo_nodo(tags):
-    """Tipo de aviso de un nodo (ver cabecera) o None. Prioridad: traffic_calming, ford, paso a nivel, highway
-    (stop, give_way, traffic_signals, crossing), hazard."""
-    calming = limpio(tags.get("traffic_calming"))
-    if calming and calming != "no":
-        return calming
+def tipos_nodo(tags):
+    """Todos los tipos de aviso de un nodo (ver cabecera), sin repetir y en este orden: traffic_calming (puede llevar
+    varios valores separados por `;`), ford, paso a nivel, highway (stop, give_way, traffic_signals, crossing), hazard.
+    Lista vacía si no hay nada que avisar. `rumble_strips` se normaliza a `rumble_strip`."""
+    tipos = []
+
+    def anadir(tipo):
+        if tipo not in tipos:
+            tipos.append(tipo)
+
+    for valor in limpio(tags.get("traffic_calming")).split(";"):
+        valor = valor.strip()
+        if valor and valor != "no":
+            anadir("rumble_strip" if valor == "rumble_strips" else valor)
     if tags.get("ford") == "yes":
-        return "ford"
+        anadir("ford")
     if tags.get("railway") == "level_crossing":
-        return "level_crossing"
+        anadir("level_crossing")
     if tags.get("highway") in HIGHWAY_NODO:
-        return tags.get("highway")
-    if tags.get("highway") == "crossing":
+        anadir(tags.get("highway"))
+    elif tags.get("highway") == "crossing":
         paso = limpio(tags.get("crossing"))
-        if paso == "no":
-            return None
-        return "crossing:" + paso if paso else "crossing"
+        if paso != "no":
+            anadir("crossing:" + paso if paso else "crossing")
     peligro = limpio(tags.get("hazard"))
     if peligro and peligro != "no":
-        return "hazard:" + peligro
-    return None
+        anadir("hazard:" + peligro)
+    return tipos
+
+
+def tipo_nodo(tags):
+    """Primer tipo de aviso de un nodo (el de más prioridad) o None; ver `tipos_nodo`."""
+    tipos = tipos_nodo(tags)
+    return tipos[0] if tipos else None
+
+
+def lineas_nodo(lat_e6, lon_e6, tipos):
+    """Líneas `N` de un nodo: una por tipo (el formato v1 solo admite un tipo por línea; el motor lee cada una)."""
+    return [f"N\t{lat_e6},{lon_e6}\t{tipo}\n" for tipo in tipos]
 
 
 def es_estructura(bridge, tunnel):
@@ -277,28 +299,51 @@ def cmd_etiquetas(pbf, destino):
             self.salida = salida
             self.vias = 0
             self.nodos = 0
+            self.vados = {}
+            self.vados_en_via = set()
+            self.vados_descartados = 0
 
         def node(self, n):
-            tipo = tipo_nodo(n.tags)
-            if tipo is None or not n.location.valid():
+            tipos = tipos_nodo(n.tags)
+            if not tipos or not n.location.valid():
                 return
-            self.salida.write(f"N\t{round(n.location.lat * 1e6)},{round(n.location.lon * 1e6)}\t{tipo}\n")
-            self.nodos += 1
+            lat, lon = round(n.location.lat * 1e6), round(n.location.lon * 1e6)
+            if "ford" in tipos:
+                # Un vado solo avisa si es vértice de una vía circulable (CLASES): se decide en `way`, que va después.
+                self.vados[n.id] = (lat, lon)
+                tipos = [t for t in tipos if t != "ford"]
+            for linea in lineas_nodo(lat, lon, tipos):
+                self.salida.write(linea)
+                self.nodos += 1
 
         def way(self, w):
             tags = w.tags
             if tags.get("highway") not in CLASES or tags.get("area") == "yes":
                 return
+            if self.vados:
+                for ref in w.nodes:
+                    if ref.ref in self.vados:
+                        self.vados_en_via.add(ref.ref)
             campos = campos_via(tags)
             if campos is None:
                 return
             self.salida.write("\t".join(["V", str(w.id)] + campos) + "\n")
             self.vias += 1
 
+        def cerrar(self):
+            """Escribe los vados que son vértice de una vía circulable (los de cauces y pistas se descartan)."""
+            for id_nodo in sorted(self.vados_en_via):
+                lat, lon = self.vados[id_nodo]
+                for linea in lineas_nodo(lat, lon, ["ford"]):
+                    self.salida.write(linea)
+                    self.nodos += 1
+            self.vados_descartados = len(self.vados) - len(self.vados_en_via)
+
     with open(destino, "w", encoding="utf-8", newline="\n") as salida:
         manejador = Etiquetas(salida)
         manejador.apply_file(pbf)
-    print(f"etiquetas: {manejador.vias} vías, {manejador.nodos} nodos")
+        manejador.cerrar()
+    print(f"etiquetas: {manejador.vias} vías, {manejador.nodos} nodos ({manejador.vados_descartados} vados fuera de vías)")
     return 0
 
 

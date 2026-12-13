@@ -173,7 +173,10 @@ del repo de la app.
   N  lat_e6,lon_e6  tipo                                                 (nodos, en millonésimas de grado)
   P  id_via  5  z0_dm,d1,d2,...                                          (una por cada vía de vias-mallorca)
   ```
-- `tipo` de `N`: valor de `traffic_calming` (`bump`, `hump`, `table`…), `ford`, `level_crossing`, `stop`, `give_way`,
+- Un nodo con varios avisos (resalto y stop, p. ej.) lleva una línea `N` por tipo con las mismas coordenadas. `ford` solo
+  se emite si el nodo es vértice de una vía circulable (se descartan los de cauces y pistas).
+- `tipo` de `N`: valor de `traffic_calming` (`bump`, `hump`, `table`, `cushion`, `chicane`, `choker`…; `rumble_strip(s)` va
+  como `rumble_strip`), `ford`, `level_crossing`, `stop`, `give_way`,
   `traffic_signals`, `crossing` o `crossing:<valor>` (paso de peatones; valor de `crossing=*`, `crossing=no` se descarta) o
   `hazard:<valor>`. Las clases de vía son las de `vias.py`.
 - `P`: altura del MDT05 (interpolación bilineal) en decímetros enteros cada 5 m a lo largo de la polilínea de la vía en

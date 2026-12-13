@@ -314,6 +314,30 @@ class ViasNotasTest(unittest.TestCase):
         self.assertIsNone(tipo({}))
         self.assertEqual(tipo({"highway": "stop", "traffic_calming": "bump"}), "bump")
 
+    def test_varios_tipos_por_nodo(self):
+        tipos = vias_notas.tipos_nodo
+        self.assertEqual(tipos({"traffic_calming": "bump", "highway": "stop"}), ["bump", "stop"])
+        self.assertEqual(tipos({"traffic_calming": "table", "highway": "crossing", "crossing": "zebra"}),
+                         ["table", "crossing:zebra"])
+        self.assertEqual(tipos({"highway": "traffic_signals", "crossing": "traffic_signals", "hazard": "animals"}),
+                         ["traffic_signals", "hazard:animals"])
+        self.assertEqual(tipos({"traffic_calming": "bump;table", "ford": "yes"}), ["bump", "table", "ford"])
+        self.assertEqual(tipos({"traffic_calming": "bump;bump"}), ["bump"])
+        self.assertEqual(tipos({"highway": "crossing", "crossing": "no"}), [])
+        self.assertEqual(tipos({}), [])
+
+    def test_tipos_de_resalto(self):
+        tipos = vias_notas.tipos_nodo
+        for valor in ("chicane", "choker", "cushion", "yes"):
+            self.assertEqual(tipos({"traffic_calming": valor}), [valor])
+        self.assertEqual(tipos({"traffic_calming": "rumble_strip"}), ["rumble_strip"])
+        self.assertEqual(tipos({"traffic_calming": "rumble_strips"}), ["rumble_strip"])
+
+    def test_lineas_de_nodo_una_por_tipo(self):
+        self.assertEqual(vias_notas.lineas_nodo(39550000, 2650000, ["bump", "stop"]),
+                         ["N\t39550000,2650000\tbump\n", "N\t39550000,2650000\tstop\n"])
+        self.assertEqual(vias_notas.lineas_nodo(1, 2, []), [])
+
     def test_lectura_de_via(self):
         linea = "42\tprimary\t90\t\t\tyes\tMa-10\tCarretera\t39000000,3000000;39001000,3000500\n"
         self.assertEqual(vias_notas.leer_via(linea), ("42", [(39_000_000, 3_000_000), (39_001_000, 3_000_500)]))
