@@ -20,10 +20,16 @@ túneles y escribe el mismo formato de `perfil`.
 
 Formato de `vias-notas-mallorca.tsv.gz` (v1), UTF-8, campos separados por tabulador, una línea por registro:
   #vias-notas v1
-  V  id_via  bridge  tunnel  junction  lanes  width  hazard  surface      (valores de OSM; vacíos si no hay)
+  V  id_via  bridge  tunnel  junction  lanes  width  hazard  surface  cruza_agua   (valores de OSM; vacíos si no hay)
   N  lat_e6,lon_e6  tipo                                                    (nodo con algo que avisar)
   P  id_via  5  z0_dm,d1,d2,...                                             (perfil de altura de la vía)
-`V` solo existe para vías con alguna de esas etiquetas. `tipo` de `N`: valor de `traffic_calming` (bump, hump, table…),
+`V` solo existe para vías con alguna de las etiquetas de OSM (`cruza_agua` no cuenta: es una columna derivada). `cruza_agua` es la
+última columna (añadida sin cambiar la cabecera `v1`: quien lea solo las columnas anteriores sigue valiendo) y vale `1` si la vía es un
+puente (`bridge` distinto de vacío o `no`) que cruza agua, `0` en cualquier otro caso. Cruza agua si su polilínea corta o toca
+(segmento con segmento, en lat/lon planos) una vía de agua: `waterway=river|stream|canal|ditch|drain` (también las intermitentes;
+no las entubadas: `tunnel` distinto de vacío o `no`, `culvert` o `covered=yes`) o el contorno de un `natural=water` (o
+`waterway=riverbank`, o un miembro `outer` de una relación multipolygon de agua), o si un extremo del puente cae dentro de un
+`natural=water` cerrado. `tipo` de `N`: valor de `traffic_calming` (bump, hump, table…),
 `ford` (solo vértices de una vía circulable), `level_crossing`, `stop`, `give_way`, `traffic_signals`, `crossing` o
 `crossing:<valor>` (paso de peatones,
 valor de `crossing=*`: `zebra`, `marked`, `unmarked`, `uncontrolled`…; `crossing=no` se descarta) o `hazard:<valor>`.
@@ -48,8 +54,11 @@ import sys
 CABECERA = "#vias-notas v1"
 PASO = 5.0
 RADIO = 6371000.0
-# Etiquetas de la vía que se guardan, en el orden de las columnas de `V`.
+# Etiquetas de la vía que se guardan, en el orden de las columnas de `V` (después va `cruza_agua`, que se calcula).
 ETIQUETAS_VIA = ("bridge", "tunnel", "junction", "lanes", "width", "hazard", "surface")
+# waterway=* que cuenta como agua que se cruza (líneas) y celda de la rejilla de puentes (millonésimas de grado, ~500 m).
+WATERWAY_LINEA = ("river", "stream", "canal", "ditch", "drain")
+CELDA_E6 = 5000
 # highway=* de nodo que se avisa.
 HIGHWAY_NODO = ("stop", "give_way", "traffic_signals")
 # Altura valida del MDT en Mallorca (fuera: sin dato = 0), igual que relieve.sh.
@@ -125,6 +134,133 @@ def ids_estructuras(lineas):
         if len(c) >= 4 and es_estructura(c[2], c[3]):
             ids.add(c[1])
     return ids
+
+
+def linea_via(id_via, campos, cruza_agua=False):
+    """Línea `V` de una vía: `campos` (valores de ETIQUETAS_VIA) y la columna final `cruza_agua` (0/1)."""
+    return "\t".join(["V", str(id_via)] + list(campos) + ["1" if cruza_agua else "0"]) + "\n"
+
+
+def es_puente(campos):
+    """¿Es un puente según los `campos_via` de una vía (primera columna = bridge)?"""
+    return campos[0] not in ("", "no")
+
+
+def clase_agua(tags, miembro_de_agua=False):
+    """Cómo cuenta una vía de OSM para «cruza agua»: `"linea"` (waterway río/arroyo/canal/acequia/dren que no va entubado),
+    `"contorno"` (natural=water, waterway=riverbank o miembro outer de una relación de agua) o None."""
+    waterway = tags.get("waterway")
+    if waterway in WATERWAY_LINEA:
+        entubada = limpio(tags.get("tunnel")) not in ("", "no") or limpio(tags.get("culvert")) not in ("", "no")
+        if entubada or tags.get("covered") == "yes":
+            return None
+        return "linea"
+    if tags.get("natural") == "water" or waterway == "riverbank" or miembro_de_agua:
+        return "contorno"
+    return None
+
+
+def celda(lat_e6, lon_e6):
+    return (lat_e6 // CELDA_E6, lon_e6 // CELDA_E6)
+
+
+def celdas_caja(puntos):
+    """Celdas de la rejilla que cubre el recuadro de los puntos [(lat_e6, lon_e6), ...]."""
+    lats = [p[0] for p in puntos]
+    lons = [p[1] for p in puntos]
+    f0, f1 = min(lats) // CELDA_E6, max(lats) // CELDA_E6
+    c0, c1 = min(lons) // CELDA_E6, max(lons) // CELDA_E6
+    return ((f, c) for f in range(f0, f1 + 1) for c in range(c0, c1 + 1))
+
+
+def _orientacion(a, b, c):
+    v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    return (v > 0) - (v < 0)
+
+
+def _en_caja(a, b, p):
+    return min(a[0], b[0]) <= p[0] <= max(a[0], b[0]) and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
+
+
+def segmentos_se_cortan(a, b, c, d):
+    """¿Se cortan o se tocan los segmentos a-b y c-d? Puntos (lat_e6, lon_e6) con aritmética entera exacta (incluye colineales
+    que se solapan y el contacto en un extremo)."""
+    o1, o2, o3, o4 = _orientacion(a, b, c), _orientacion(a, b, d), _orientacion(c, d, a), _orientacion(c, d, b)
+    if o1 != o2 and o3 != o4:
+        return True
+    return ((o1 == 0 and _en_caja(a, b, c)) or (o2 == 0 and _en_caja(a, b, d))
+            or (o3 == 0 and _en_caja(c, d, a)) or (o4 == 0 and _en_caja(c, d, b)))
+
+
+def punto_en_anillo(p, anillo):
+    """¿Cae p dentro del anillo cerrado [(lat_e6, lon_e6), ...] (el primer punto repetido al final)? Par-impar; el borde cuenta."""
+    dentro = False
+    for a, b in zip(anillo, anillo[1:]):
+        if _orientacion(a, b, p) == 0 and _en_caja(a, b, p):
+            return True
+        if (a[1] > p[1]) != (b[1] > p[1]):
+            # Cruce del rayo hacia +lat a la altura de p[1]: comparación entera sin dividir.
+            lado = (b[0] - a[0]) * (p[1] - a[1]) - (p[0] - a[0]) * (b[1] - a[1])
+            if (lado > 0) == (b[1] > a[1]):
+                dentro = not dentro
+    return dentro
+
+
+def cruza_agua(puntos_puente, segmentos_agua, anillos_agua=()):
+    """¿Cruza agua un puente? `puntos_puente`: polilínea [(lat_e6, lon_e6), ...]; `segmentos_agua`: [((lat, lon), (lat, lon)), ...]
+    de vías de agua y contornos de agua; `anillos_agua`: contornos cerrados de natural=water (para un extremo del puente que
+    quede dentro del agua sin cortar el contorno). Cortar o tocar cuenta."""
+    if not puntos_puente:
+        return False
+    puente = list(zip(puntos_puente, puntos_puente[1:])) or [(puntos_puente[0], puntos_puente[0])]
+    for c, d in segmentos_agua:
+        for a, b in puente:
+            if segmentos_se_cortan(a, b, c, d):
+                return True
+    extremos = (puntos_puente[0], puntos_puente[-1])
+    return any(punto_en_anillo(p, anillo) for anillo in anillos_agua for p in extremos)
+
+
+class IndiceAgua:
+    """Agua cercana a los puentes en una rejilla: solo guarda los segmentos y anillos cuyo recuadro toca una celda con puente."""
+
+    def __init__(self, celdas_puentes):
+        self.celdas = celdas_puentes
+        self.segmentos = {}
+        self.anillos = {}
+        self.guardados = 0
+
+    def _celdas_utiles(self, puntos):
+        """Celdas con puente dentro del recuadro de `puntos` (recorre la menor de las dos colecciones)."""
+        lats = [p[0] for p in puntos]
+        lons = [p[1] for p in puntos]
+        f0, f1 = min(lats) // CELDA_E6, max(lats) // CELDA_E6
+        c0, c1 = min(lons) // CELDA_E6, max(lons) // CELDA_E6
+        if (f1 - f0 + 1) * (c1 - c0 + 1) <= len(self.celdas):
+            return [(f, c) for f in range(f0, f1 + 1) for c in range(c0, c1 + 1) if (f, c) in self.celdas]
+        return [(f, c) for f, c in self.celdas if f0 <= f <= f1 and c0 <= c <= c1]
+
+    def anadir(self, puntos, contorno=False):
+        """Añade una vía de agua (lista de puntos); si es un contorno cerrado, también como anillo."""
+        for a, b in zip(puntos, puntos[1:]):
+            for clave in self._celdas_utiles((a, b)):
+                self.segmentos.setdefault(clave, []).append((a, b))
+                self.guardados += 1
+        if contorno and len(puntos) >= 4 and puntos[0] == puntos[-1]:
+            for clave in self._celdas_utiles(puntos):
+                self.anillos.setdefault(clave, []).append(puntos)
+
+    def cruza(self, puntos_puente):
+        segmentos = {}
+        for clave in celdas_caja(puntos_puente):
+            for s in self.segmentos.get(clave, ()):
+                segmentos[s] = None
+        anillos = []
+        for p in (puntos_puente[0], puntos_puente[-1]):
+            for anillo in self.anillos.get(celda(*p), ()):
+                if not any(anillo is x for x in anillos):
+                    anillos.append(anillo)
+        return cruza_agua(puntos_puente, list(segmentos), anillos)
 
 
 def leer_via(linea):
@@ -293,7 +429,13 @@ def cmd_etiquetas(pbf, destino):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from vias import CLASES
 
+    def punto(ref):
+        return round(ref.location.lat * 1e6), round(ref.location.lon * 1e6)
+
     class Etiquetas(osmium.SimpleHandler):
+        """Primera pasada: etiquetas de vías y nodos; de los puentes guarda su polilínea (sus líneas `V` se escriben al
+        final, cuando se sabe si cruzan agua) y de las relaciones de agua, los ids de sus ways outer."""
+
         def __init__(self, salida):
             super().__init__()
             self.salida = salida
@@ -302,6 +444,9 @@ def cmd_etiquetas(pbf, destino):
             self.vados = {}
             self.vados_en_via = set()
             self.vados_descartados = 0
+            self.puentes = {}  # id de vía -> (campos, polilínea)
+            self.celdas_puentes = set()
+            self.outer_agua = set()
 
         def node(self, n):
             tipos = tipos_nodo(n.tags)
@@ -327,8 +472,23 @@ def cmd_etiquetas(pbf, destino):
             campos = campos_via(tags)
             if campos is None:
                 return
-            self.salida.write("\t".join(["V", str(w.id)] + campos) + "\n")
             self.vias += 1
+            if not es_puente(campos):
+                self.salida.write(linea_via(w.id, campos))
+                return
+            puntos = [punto(ref) for ref in w.nodes if ref.location.valid()]
+            if puntos:
+                self.puentes[w.id] = (campos, puntos)
+                self.celdas_puentes.update(celdas_caja(puntos))
+            else:  # sin geometría (extracto que no trae sus nodos): no se puede saber
+                self.salida.write(linea_via(w.id, campos))
+
+        def relation(self, r):
+            tags = r.tags
+            if tags.get("type") == "multipolygon" and (tags.get("natural") == "water" or tags.get("waterway") == "riverbank"):
+                for m in r.members:
+                    if m.type == "w" and m.role == "outer":
+                        self.outer_agua.add(m.ref)
 
         def cerrar(self):
             """Escribe los vados que son vértice de una vía circulable (los de cauces y pistas se descartan)."""
@@ -339,11 +499,37 @@ def cmd_etiquetas(pbf, destino):
                     self.nodos += 1
             self.vados_descartados = len(self.vados) - len(self.vados_en_via)
 
+    class Agua(osmium.SimpleHandler):
+        """Segunda pasada: solo guarda el agua cuyo recuadro toca una celda con puente."""
+
+        def __init__(self, indice, outer_agua):
+            super().__init__()
+            self.indice = indice
+            self.outer_agua = outer_agua
+
+        def way(self, w):
+            clase = clase_agua(w.tags, w.id in self.outer_agua)
+            if clase is None:
+                return
+            puntos = [punto(ref) for ref in w.nodes if ref.location.valid()]
+            if len(puntos) >= 2:
+                self.indice.anadir(puntos, contorno=clase == "contorno")
+
     with open(destino, "w", encoding="utf-8", newline="\n") as salida:
         manejador = Etiquetas(salida)
-        manejador.apply_file(pbf)
+        manejador.apply_file(pbf, locations=True)
         manejador.cerrar()
-    print(f"etiquetas: {manejador.vias} vías, {manejador.nodos} nodos ({manejador.vados_descartados} vados fuera de vías)")
+        indice = IndiceAgua(manejador.celdas_puentes)
+        if manejador.puentes:
+            Agua(indice, manejador.outer_agua).apply_file(pbf, locations=True)
+        sobre_agua = 0
+        for id_via in sorted(manejador.puentes):
+            campos, puntos = manejador.puentes[id_via]
+            cruza = indice.cruza(puntos)
+            sobre_agua += cruza
+            salida.write(linea_via(id_via, campos, cruza))
+    print(f"etiquetas: {manejador.vias} vías, {manejador.nodos} nodos ({manejador.vados_descartados} vados fuera de vías); "
+          f"puentes: {len(manejador.puentes)}, cruzan agua: {sobre_agua} ({indice.guardados} segmentos de agua cercanos)")
     return 0
 
 

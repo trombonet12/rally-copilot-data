@@ -169,10 +169,20 @@ del repo de la app.
 - Formato v1: UTF-8, campos separados por tabulador, primera línea `#vias-notas v1`:
 
   ```
-  V  id_via  bridge  tunnel  junction  lanes  width  hazard  surface     (vacíos si no hay; solo vías con alguna)
+  V  id_via  bridge  tunnel  junction  lanes  width  hazard  surface  cruza_agua   (etiquetas vacías si no hay; solo vías con alguna)
   N  lat_e6,lon_e6  tipo                                                 (nodos, en millonésimas de grado)
   P  id_via  5  z0_dm,d1,d2,...                                          (una por cada vía de vias-mallorca)
   ```
+- `cruza_agua` (0/1) es la última columna de `V`: `1` si la vía es un puente (`bridge` distinto de vacío o `no`) que cruza agua.
+  Es una columna extra al final, retrocompatible: la cabecera sigue siendo `v1` y quien lea solo las columnas anteriores sigue
+  valiendo. No cuenta para decidir qué vías llevan `V` (solo las etiquetas de OSM). Para túneles y vías sin puente es `0`.
+  Cálculo (`etiquetas`, dos pasadas de pyosmium con ubicaciones): la 1.ª guarda la polilínea de cada puente y los ways `outer`
+  de las relaciones multipolygon de agua; la 2.ª guarda solo el agua cuyo recuadro toca una celda de ~500 m con puente. El
+  puente cruza agua si **corta o toca** (segmento con segmento, lat/lon planos, enteros exactos) una vía de agua
+  (`waterway=river|stream|canal|ditch|drain`, también intermitentes; se excluyen las entubadas: `tunnel` distinto de vacío o `no`,
+  `culvert` o `covered=yes`) o el contorno de un `natural=water` (también `waterway=riverbank` y miembros `outer` de relaciones
+  de agua), o si un extremo del puente queda dentro de un `natural=water` cerrado. Un arroyo paralelo y cercano no cuenta. Las
+  líneas `V` de los puentes se escriben al final del bloque de vías (por id).
 - Un nodo con varios avisos (resalto y stop, p. ej.) lleva una línea `N` por tipo con las mismas coordenadas. `ford` solo
   se emite si el nodo es vértice de una vía circulable (se descartan los de cauces y pistas).
 - `tipo` de `N`: valor de `traffic_calming` (`bump`, `hump`, `table`, `cushion`, `chicane`, `choker`…; `rumble_strip(s)` va
